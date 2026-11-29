@@ -1,0 +1,131 @@
+// Copyright (c) 2026, WSO2 LLC. (https://www.wso2.com). All Rights Reserved.
+//
+// This software is the property of WSO2 LLC. and its suppliers, if any.
+// Dissemination of any information or reproduction of any material contained
+// herein in any form is strictly forbidden, unless permitted by WSO2 expressly.
+// You may not alter or remove any copyright or other notice from copies of this content.
+
+// Client for the sales entity service exposed through Choreo. Authenticates as the MCP
+// server's own application (OAuth 2.0 client credentials); the user's token is never sent.
+
+import type { BackendConfig } from "../config.js";
+import { log } from "../log.js";
+import {
+  BackendError,
+  type ContactFilter,
+  type CustomersFilter,
+  type OpportunityFilter,
+  type SalesBackend,
+  type SalesRecord,
+  type StageHistoryFilter,
+} from "./types.js";
+
+interface CachedToken {
+  value: string;
+  expiresAt: number;
+}
+
+export class LiveBackend implements SalesBackend {
+  readonly name = "live" as const;
+  private token: CachedToken | undefined;
+  private pendingToken: Promise<string> | undefined;
+
+  constructor(private readonly config: BackendConfig, private readonly fetchImpl: typeof fetch = fetch) {}
+
+  searchCustomers(filter: CustomersFilter, correlationId: string) {
+    return this.post("/customer-search", filter, correlationId);
+  }
+
+  searchContacts(filter: ContactFilter, correlationId: string) {
+    return this.post("/contacts/search", filter, correlationId);
+  }
+
+  searchOpportunities(filter: OpportunityFilter, correlationId: string) {
+    return this.post("/opportunities/search", filter, correlationId);
+  }
+
+  searchStageHistory(filter: StageHistoryFilter, correlationId: string) {
+    return this.post("/opportunities/stage-history/search", filter, correlationId);
+  }
+
+  /** Returns a cached access token, fetching a new one shortly before expiry. One fetch at a time. */
+  private async accessToken(forceRefresh = false): Promise<string> {
+    if (!forceRefresh && this.token && Date.now() < this.token.expiresAt) return this.token.value;
+    if (!this.pendingToken) {
+      this.pendingToken = this.fetchToken().finally(() => {
+        this.pendingToken = undefined;
+      });
+    }
+    return this.pendingToken;
+  }
+
+  private async fetchToken(): Promise<string> {
+    const body = new URLSearchParams({ grant_type: "client_credentials" });
+    if (this.config.scopes) body.set("scope", this.config.scopes);
+    const basic = Buffer.from(`${encodeURIComponent(this.config.clientId)}:${encodeURIComponent(this.config.clientSecret)}`).toString("base64");
+    let response: Response;
+    try {
+      response = await this.fetchImpl(this.config.tokenUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json", Authorization: `Basic ${basic}` },
+        body,
+        signal: AbortSignal.timeout(this.config.timeoutMs),
+      });
+    } catch (error) {
+      log.error("backend.token_request_failed", { message: error instanceof Error ? error.message : String(error) });
+      throw new BackendError("Could not reach the backend token endpoint");
+    }
+    if (!response.ok) {
+      log.error("backend.token_rejected", { status: response.status });
+      throw new BackendError("The backend rejected the server's credentials", response.status);
+    }
+    const json = (await response.json().catch(() => ({}))) as { access_token?: unknown; expires_in?: unknown };
+    if (typeof json.access_token !== "string" || !json.access_token) {
+      throw new BackendError("The backend token response had no access_token");
+    }
+    const lifetimeSeconds = typeof json.expires_in === "number" && json.expires_in > 0 ? json.expires_in : 300;
+    // Refresh 60 s early (or at half-life for very short tokens).
+    const margin = Math.min(60, lifetimeSeconds / 2);
+    this.token = { value: json.access_token, expiresAt: Date.now() + (lifetimeSeconds - margin) * 1000 };
+    return json.access_token;
+  }
+
+  private async post(path: string, payload: unknown, correlationId: string, retried = false): Promise<SalesRecord[]> {
+    const token = await this.accessToken(retried);
+    const started = Date.now();
+    let response: Response;
+    try {
+      response = await this.fetchImpl(`${this.config.baseUrl}${path}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+          Authorization: `Bearer ${token}`,
+          correlationId,
+        },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(this.config.timeoutMs),
+      });
+    } catch (error) {
+      const timedOut = error instanceof Error && error.name === "TimeoutError";
+      log.error("backend.request_failed", { path, correlationId, timedOut, message: error instanceof Error ? error.message : String(error) });
+      throw new BackendError(timedOut ? "The sales backend did not respond in time" : "Could not reach the sales backend");
+    }
+
+    // A token revoked or expired early: refresh once and retry.
+    if (response.status === 401 && !retried) {
+      await response.body?.cancel();
+      return this.post(path, payload, correlationId, true);
+    }
+
+    log.info("backend.request", { path, correlationId, status: response.status, ms: Date.now() - started });
+    if (!response.ok) {
+      await response.body?.cancel();
+      if (response.status === 400) throw new BackendError("The sales backend rejected the search criteria", 400);
+      throw new BackendError(`The sales backend returned an error (HTTP ${response.status})`, response.status);
+    }
+    const json: unknown = await response.json().catch(() => undefined);
+    if (!Array.isArray(json)) throw new BackendError("The sales backend returned an unexpected response");
+    return json.filter((item): item is SalesRecord => !!item && typeof item === "object" && !Array.isArray(item));
+  }
+}

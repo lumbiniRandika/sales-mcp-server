@@ -1,0 +1,28 @@
+{
+  "name": "sales-mcp-server",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Remote MCP server (Streamable HTTP) that gives Claude read-only sales data from the Choreo sales entity service, secured with Asgardeo",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "main": "dist/index.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/index.js",
+    "dev": "npm run build && npm start",
+    "test": "npm run build && node --test test/"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "express": "5.3.0",
+    "jose": "6.2.18",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/express": "5.0.6",
+    "@types/node": "24.19.4",
+    "typescript": "5.9.3"
+  }
+}
