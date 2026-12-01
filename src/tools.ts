@@ -14,7 +14,7 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { userFrom } from "./auth.js";
 import { BackendError, type SalesBackend, type SalesRecord } from "./backend/types.js";
-import { log } from "./log.js";
+import { currentRequestId, log } from "./log.js";
 import type { RateLimiter } from "./rateLimit.js";
 
 export interface ToolContext {
@@ -62,6 +62,16 @@ function failure(message: string): CallToolResult {
   return { isError: true, content: [{ type: "text", text: message }] };
 }
 
+// Tool arguments that can hold personal data (names, email addresses). Their values are replaced in
+// logs; IDs, regions, industries, countries, status and paging values are kept for audit.
+const PII_ARGS = new Set(["name", "email", "ownerEmails", "nameContains"]);
+
+export function redactArgs(args: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(
+    Object.entries(args).map(([k, v]) => [k, PII_ARGS.has(k) ? (Array.isArray(v) ? `[${v.length} redacted]` : "[redacted]") : v]),
+  );
+}
+
 const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true } as const;
 
 export function registerTools(server: McpServer, ctx: ToolContext): void {
@@ -78,8 +88,13 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
     return async (args: A, extra: { authInfo?: Parameters<typeof userFrom>[0] }): Promise<CallToolResult> => {
       const user = userFrom(extra.authInfo);
       const userKey = user?.sub ?? "anonymous";
-      const correlationId = randomUUID();
-      const audit = { tool, correlationId, sub: user?.sub, username: user?.username ?? user?.email, args };
+      // Same ID as the HTTP request, so the access log, audit line, backend call and the
+      // reference shown to the user all match.
+      const correlationId = currentRequestId() ?? randomUUID();
+      const audit = {
+        tool, correlationId, user: user?.userRef, tokenId: user?.tokenId, client: user?.clientId,
+        args: redactArgs(args),
+      };
       if (!ctx.rateLimiter.allow(userKey)) {
         log.warn("tool.rate_limited", audit);
         return failure("Too many requests. Wait a minute and try again.");

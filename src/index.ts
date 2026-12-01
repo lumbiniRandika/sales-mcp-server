@@ -8,8 +8,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { parseEnv } from "node:util";
 import { LiveBackend } from "./backend/live.js";
-import { MockBackend } from "./backend/mock.js";
-import type { SalesBackend } from "./backend/types.js";
 import { ConfigError, loadConfig, type Config } from "./config.js";
 import { log } from "./log.js";
 import { createApp } from "./server.js";
@@ -36,25 +34,33 @@ try {
   throw error;
 }
 
-const backend: SalesBackend = config.backend.mode === "live" ? new LiveBackend(config.backend) : new MockBackend();
-const app = createApp(config, backend);
+// Older builds had a mock backend selected by BACKEND_MODE; it no longer exists.
+if (process.env["BACKEND_MODE"] !== undefined) {
+  log.warn("config.ignored", { variable: "BACKEND_MODE", message: "Ignored: the server always calls the sales entity service" });
+}
+
+const app = createApp(config, new LiveBackend(config.backend));
 
 const server = app.listen(config.port, "0.0.0.0", () => {
   log.info("server.started", {
     port: config.port,
-    backend: backend.name,
-    auth: config.auth
-      ? {
-          issuer: config.auth.issuer,
-          resource: config.auth.resource.href,
-          scopes: config.auth.requiredScopes,
-          clientId: config.auth.clientId ?? null,
-          requiredGroups: config.auth.requiredGroups,
-          metadataUrl: config.auth.metadataUrl.href,
-        }
-      : "off",
+    // Client ID and URLs only; the client secret is never logged.
+    backend: {
+      baseUrl: config.backend.baseUrl,
+      tokenUrl: config.backend.tokenUrl,
+      clientId: config.backend.clientId,
+      scopes: config.backend.scopes || null,
+      timeoutMs: config.backend.timeoutMs,
+    },
+    auth: {
+      issuer: config.auth.issuer,
+      resource: config.auth.resource.href,
+      scopes: config.auth.requiredScopes,
+      clientId: config.auth.clientId ?? null,
+      requiredGroups: config.auth.requiredGroups,
+      metadataUrl: config.auth.metadataUrl.href,
+    },
   });
-  if (backend.name === "mock") log.warn("backend.mock", { message: "BACKEND_MODE=mock: tools return demo data" });
 });
 
 function shutdown(signal: string): void {

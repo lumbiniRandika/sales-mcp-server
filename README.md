@@ -24,6 +24,34 @@ applies a per-user rate limit, returns only an allow-listed set of fields, caps 
 count, outcome, correlation ID). The correlation ID is sent to the backend as the `correlationId`
 header and shown to the user on errors.
 
+### Request IDs
+
+Every HTTP request gets one ID: the gateway's `X-Request-Id` when it is present and well-formed
+(8-128 characters of `A-Z a-z 0-9 . _ : -`), otherwise a new UUID. The server returns it in the
+`X-Request-Id` response header and adds it as `requestId` to every log line written for that request:
+the `http.request` access line (method, path, status, duration, `user`, `tokenId`; health checks are not
+logged), auth rejections, `backend.request` and the `tool.call` audit line. The same value is the
+tool's correlation ID, so one ID links the gateway log, the server logs, the sales entity service
+log and the reference a user reports. To trace a request:
+
+```bash
+kubectl logs deploy/<sales-mcp deployment> | grep '"requestId":"<id>"'
+```
+
+### No personal data in logs
+
+User and token identity come from the validated token, never from request headers:
+
+| Field | Value | Use |
+|---|---|---|
+| `user` | Asgardeo user ID (`sub`, a UUID). If the app's subject attribute is email or username, `h:` + 16 hex chars of its SHA-256 instead | Look the user up in the Asgardeo console (Users → user ID); same value across tokens |
+| `tokenId` | the token's `jti`, or `h:` + a hash of the token | Groups all calls made with one access token |
+| `client` | `azp` / `client_id` | Which Asgardeo app the token was issued to |
+
+Names, email addresses and usernames are not logged. Tool arguments that can hold personal data
+(`name`, `email`, `ownerEmails`, `nameContains`) are logged as `[redacted]`; Salesforce IDs, regions,
+industries, countries, status and paging values are kept. Returned records are never logged.
+
 ## Authentication
 
 Same model as [mock-mcp-server](https://github.com/SaviNimz/mock-mcp-server), with the fixes found
@@ -65,20 +93,29 @@ server at another organization.
 | `ASGARDEO_CLIENT_ID` | yes for Asgardeo | Claude app client ID |
 | `REQUIRED_GROUPS`, `GROUPS_CLAIM` | no | group restriction |
 | `PROTECTED_RESOURCE_METADATA_URL` | no | override the URL advertised in `WWW-Authenticate` |
-| `AUTH_DISABLED` | no | `true` = no auth, **local testing only** |
-| `BACKEND_MODE` | no | `mock` (default, demo data) or `live` |
-| `BACKEND_BASE_URL`, `BACKEND_TOKEN_URL`, `BACKEND_CLIENT_ID`, `BACKEND_CLIENT_SECRET` | when `live` | Choreo dev application (client credentials) |
+| `BACKEND_BASE_URL`, `BACKEND_TOKEN_URL`, `BACKEND_CLIENT_ID`, `BACKEND_CLIENT_SECRET` | yes | Choreo dev application (client credentials) |
 | `BACKEND_SCOPES`, `BACKEND_TIMEOUT_MS` | no | |
 | `PORT`, `MAX_RESULTS`, `RATE_LIMIT_PER_MINUTE` | no | defaults 8080, 50, 60 |
 
 The server refuses to start on an invalid or incomplete configuration and logs why.
 
-### Switching to the real backend
+### Backend
 
-Set `BACKEND_MODE=live` and the four `BACKEND_*` values from the Choreo dev application
-(store the secret as a secret in OpenChoreo). The server fetches a token with
+There is no mock or demo mode (`BACKEND_MODE` from older builds is ignored and logged as
+`config.ignored`). The tools always call the sales entity service. Set the four `BACKEND_*` values from the Choreo
+dev application (store the secret as a secret in OpenChoreo). The server fetches a token with
 `grant_type=client_credentials` (HTTP Basic client auth), caches it until 60 s before expiry,
 and refreshes once and retries if the backend answers `401`.
+
+Backend logging (bodies, tokens and the client secret are never logged):
+
+| Event | When | Fields |
+|---|---|---|
+| `server.started` | startup | `backend.baseUrl`, `tokenUrl`, `clientId`, `scopes`, `timeoutMs` |
+| `backend.token` | a new service token was issued | `tokenUrl`, `status`, `expiresIn`, `ms` |
+| `backend.token_rejected` / `backend.token_request_failed` | token endpoint refused or unreachable (wrong client ID/secret, scope, URL) | `tokenUrl`, `status` or `timedOut`, `ms` |
+| `backend.request` | every entity-service call | `method`, `path`, `status`, `ms`, `retried`, `outcome` (`ok`, `error`, `retrying_with_new_token`, `unexpected_response`), `records`, `correlationId` |
+| `backend.request_failed` | backend unreachable or timed out | `path`, `timedOut`, `message` |
 
 ## Run and test
 
@@ -90,7 +127,7 @@ npm start         # runs dist/index.js with .env
 
 `npm test` starts a fake Asgardeo (real RS256 tokens and JWKS) and a fake Choreo backend
 (client-credentials token endpoint and entity-service routes), then drives the server with the
-official MCP client: metadata paths, every token rejection case, all four tools on demo data,
+official MCP client: metadata paths, every token rejection case, all four tools against the fake backend,
 and the live backend path (token caching, 401 retry, field trimming, no user-token forwarding).
 
 ## Deploy on OpenChoreo
@@ -122,8 +159,8 @@ src/auth.ts          metadata router and token validation middleware
 src/server.ts        Express app and the MCP endpoint (stateless Streamable HTTP)
 src/tools.ts         tool definitions, argument validation, field allow-lists, audit
 src/backend/live.ts  Choreo client (client credentials, token cache, retry, timeouts)
-src/backend/mock.ts  demo data (fictitious)
 src/rateLimit.ts     per-user limit (in memory, per replica)
-src/log.ts           JSON log lines
+src/requestContext.ts request ID middleware and access log
+src/log.ts           JSON log lines (adds requestId automatically)
 test/                end-to-end tests
 ```

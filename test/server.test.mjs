@@ -17,7 +17,6 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { loadConfig } from "../dist/config.js";
 import { createApp } from "../dist/server.js";
-import { MockBackend } from "../dist/backend/mock.js";
 import { LiveBackend } from "../dist/backend/live.js";
 
 const CLIENT_ID = "claude-client-id";
@@ -35,16 +34,16 @@ function listen(app) {
 let base;          // fake Asgardeo org URL
 let privateKey;
 let kid;
-let mockUrl;       // MCP server with demo data
+let beUrl;         // fake Choreo backend
+let appUrl;        // MCP server
 let groupUrl;      // MCP server requiring a group
-let liveUrl;       // MCP server with the live backend
 const backendCalls = { token: 0, requests: [], failNextWith401: false };
 
 async function sign(claims = {}, opts = {}) {
   let jwt = new SignJWT({ scope: "read_mcp", azp: CLIENT_ID, client_id: CLIENT_ID, username: "user@example.com", groups: ["sales"], ...claims })
     .setProtectedHeader({ alg: "RS256", kid, typ: "at+jwt" })
     .setIssuer(opts.issuer ?? `${base}/oauth2/token`)
-    .setSubject("user-1")
+    .setSubject(opts.sub ?? "user-1")
     .setIssuedAt()
     .setExpirationTime(opts.exp ?? "10m");
   if (opts.audience !== null) jwt = jwt.setAudience(opts.audience ?? CLIENT_ID);
@@ -58,6 +57,10 @@ function env(extra = {}) {
     MCP_SCOPE: "read_mcp",
     ASGARDEO_CLIENT_ID: CLIENT_ID,
     RATE_LIMIT_PER_MINUTE: "1000",
+    BACKEND_BASE_URL: beUrl,
+    BACKEND_TOKEN_URL: `${beUrl}/oauth2/token`,
+    BACKEND_CLIENT_ID: "be-client",
+    BACKEND_CLIENT_SECRET: "be-secret",
     ...extra,
   };
 }
@@ -85,6 +88,14 @@ function post(url, token, body = { jsonrpc: "2.0", id: 1, method: "tools/list", 
 
 const parse = (result) => JSON.parse(result.content[0].text);
 
+// Records the fake entity service returns, per route. Extra fields check the allow-lists.
+const BACKEND_DATA = {
+  "/customer-search": [{ id: "001000000000001AAA", name: "Acme Logistics", industry: "Transportation", internalNote: "must not leak" }],
+  "/contacts/search": [{ id: "003000000000001AAA", name: "Riley Chen", email: "riley.chen@globex-bank.example", title: "Head of Integration", phone: "must not leak" }],
+  "/opportunities/search": [{ id: "006000000000001AAA", name: "Live Opp", stageName: "Proposal", arr: 1, owner: { name: "O", email: "o@example.com", id: "005X", phone: "x" }, secretField: "must not leak" }],
+  "/opportunities/stage-history/search": [{ opportunityId: "006000000000003AAA", stages: [{}, {}, {}, {}] }],
+};
+
 before(async () => {
   // Fake Asgardeo: only the JWKS is needed by the server.
   const keys = await generateKeyPair("RS256", { extractable: true });
@@ -111,23 +122,14 @@ before(async () => {
     }
     if (!/^Bearer be-token-\d+$/.test(req.get("authorization") ?? "")) return res.status(401).json({ message: "no token" });
     backendCalls.requests.push({ path: req.path, body: req.body, auth: req.get("authorization"), correlationId: req.get("correlationId") });
-    if (req.path === "/opportunities/search") {
-      return res.json([{ id: "006000000000001AAA", name: "Live Opp", stageName: "Proposal", arr: 1, owner: { name: "O", email: "o@example.com", id: "005X", phone: "x" }, secretField: "must not leak" }]);
-    }
-    res.json([]);
+    res.json(BACKEND_DATA[req.path]);
   });
-  const beUrl = await listen(be);
+  beUrl = await listen(be);
 
-  mockUrl = await listen(createApp(loadConfig(env()), new MockBackend()));
-  groupUrl = await listen(createApp(loadConfig(env({ REQUIRED_GROUPS: "app-sales-mcp-users-dev" })), new MockBackend()));
-  const liveConfig = loadConfig(env({
-    BACKEND_MODE: "live",
-    BACKEND_BASE_URL: beUrl,
-    BACKEND_TOKEN_URL: `${beUrl}/oauth2/token`,
-    BACKEND_CLIENT_ID: "be-client",
-    BACKEND_CLIENT_SECRET: "be-secret",
-  }));
-  liveUrl = await listen(createApp(liveConfig, new LiveBackend(liveConfig.backend)));
+  const appConfig = loadConfig(env());
+  appUrl = await listen(createApp(appConfig, new LiveBackend(appConfig.backend)));
+  const groupConfig = loadConfig(env({ REQUIRED_GROUPS: "app-sales-mcp-users-dev" }));
+  groupUrl = await listen(createApp(groupConfig, new LiveBackend(groupConfig.backend)));
 });
 
 after(() => {
@@ -141,12 +143,16 @@ describe("configuration", () => {
   test("rejects a base URL that includes /oauth2", () => {
     assert.throws(() => loadConfig(env({ ASGARDEO_BASE_URL: "https://api.asgardeo.io/t/x/oauth2/token" })), /without \/oauth2/);
   });
-  test("requires backend credentials in live mode", () => {
-    assert.throws(() => loadConfig(env({ BACKEND_MODE: "live" })), /BACKEND_BASE_URL is required/);
+  test("requires the backend settings", () => {
+    assert.throws(() => loadConfig(env({ BACKEND_BASE_URL: "" })), /BACKEND_BASE_URL is required/);
+    assert.throws(() => loadConfig(env({ BACKEND_CLIENT_SECRET: "" })), /BACKEND_CLIENT_SECRET is required/);
   });
-  test("defaults to mock backend and port 8080", () => {
+  test("requires the Asgardeo settings: authentication cannot be turned off", () => {
+    assert.throws(() => loadConfig(env({ ASGARDEO_BASE_URL: "", AUTH_DISABLED: "true" })), /ASGARDEO_BASE_URL is required/);
+  });
+  test("defaults to port 8080", () => {
     const c = loadConfig(env());
-    assert.equal(c.backend.mode, "mock");
+    assert.equal(c.backend.baseUrl, beUrl);
     assert.equal(c.port, 8080);
     assert.equal(c.auth.issuer, `${base}/oauth2/token`);
   });
@@ -159,7 +165,7 @@ describe("OAuth metadata", () => {
     "/sales-mcp-mcp/.well-known/oauth-protected-resource",
   ]) {
     test(`served at ${path}`, async () => {
-      const res = await fetch(mockUrl + path);
+      const res = await fetch(appUrl + path);
       assert.equal(res.status, 200);
       const body = await res.json();
       assert.equal(body.resource, RESOURCE);
@@ -168,53 +174,53 @@ describe("OAuth metadata", () => {
     });
   }
   test("health check needs no token", async () => {
-    const res = await fetch(mockUrl + "/healthz");
+    const res = await fetch(appUrl + "/healthz");
     assert.equal(res.status, 200);
-    assert.equal((await res.json()).auth, "on");
+    assert.deepEqual(await res.json(), { status: "ok" });
   });
 });
 
 describe("token validation", () => {
   test("no token: 401 with resource_metadata challenge", async () => {
-    const res = await post(mockUrl);
+    const res = await post(appUrl);
     assert.equal(res.status, 401);
     const header = res.headers.get("www-authenticate");
     assert.match(header, /^Bearer resource_metadata="https:\/\/gateway\.example\.com\/sales-mcp-mcp\/\.well-known\/oauth-protected-resource"/);
     assert.match(header, /scope="read_mcp"/);
   });
   test("aud = client ID and azp = client ID: accepted (what Asgardeo issues)", async () => {
-    const res = await post(mockUrl, await sign());
+    const res = await post(appUrl, await sign());
     assert.equal(res.status, 200);
   });
   test("aud = MCP resource: accepted", async () => {
-    const res = await post(mockUrl, await sign({ azp: "someone-else", client_id: "someone-else" }, { audience: RESOURCE }));
+    const res = await post(appUrl, await sign({ azp: "someone-else", client_id: "someone-else" }, { audience: RESOURCE }));
     assert.equal(res.status, 200);
   });
   test("aud = client ID but azp is another client: rejected", async () => {
-    const res = await post(mockUrl, await sign({ azp: "other-client", client_id: "other-client" }));
+    const res = await post(appUrl, await sign({ azp: "other-client", client_id: "other-client" }));
     assert.equal(res.status, 401);
     assert.match(res.headers.get("www-authenticate"), /error="invalid_token"/);
   });
   test("unrelated audience: rejected", async () => {
-    const res = await post(mockUrl, await sign({}, { audience: "https://other.example.com/api" }));
+    const res = await post(appUrl, await sign({}, { audience: "https://other.example.com/api" }));
     assert.equal(res.status, 401);
   });
   test("wrong issuer: rejected", async () => {
-    const res = await post(mockUrl, await sign({}, { issuer: "https://api.asgardeo.io/t/other/oauth2/token" }));
+    const res = await post(appUrl, await sign({}, { issuer: "https://api.asgardeo.io/t/other/oauth2/token" }));
     assert.equal(res.status, 401);
   });
   test("expired token: rejected", async () => {
-    const res = await post(mockUrl, await sign({}, { exp: Math.floor(Date.now() / 1000) - 120 }));
+    const res = await post(appUrl, await sign({}, { exp: Math.floor(Date.now() / 1000) - 120 }));
     assert.equal(res.status, 401);
   });
   test("tampered signature: rejected", async () => {
     const token = await sign();
     const [h, p] = token.split(".");
-    const res = await post(mockUrl, `${h}.${p}.AAAA`);
+    const res = await post(appUrl, `${h}.${p}.AAAA`);
     assert.equal(res.status, 401);
   });
   test("missing scope: 403 insufficient_scope", async () => {
-    const res = await post(mockUrl, await sign({ scope: "openid profile" }));
+    const res = await post(appUrl, await sign({ scope: "openid profile" }));
     assert.equal(res.status, 403);
     assert.match(res.headers.get("www-authenticate"), /error="insufficient_scope"/);
   });
@@ -227,15 +233,15 @@ describe("token validation", () => {
     assert.equal(res.status, 200);
   });
   test("GET on the MCP endpoint: 405", async () => {
-    const res = await fetch(mockUrl + MCP_PATH, { headers: { Authorization: `Bearer ${await sign()}` } });
+    const res = await fetch(appUrl + MCP_PATH, { headers: { Authorization: `Bearer ${await sign()}` } });
     assert.equal(res.status, 405);
   });
 });
 
-describe("MCP tools (demo data)", () => {
+describe("MCP tools", () => {
   let client;
   before(async () => {
-    client = await connect(mockUrl, await sign());
+    client = await connect(appUrl, await sign());
   });
   after(async () => {
     await client.close();
@@ -249,19 +255,22 @@ describe("MCP tools (demo data)", () => {
   });
   test("search_customers by name", async () => {
     const out = parse(await client.callTool({ name: "search_customers", arguments: { name: "acme" } }));
+    const call = backendCalls.requests.at(-1);
+    assert.equal(call.path, "/customer-search");
+    assert.equal(call.body.customerNameLike, "acme");
     assert.equal(out.count, 1);
     assert.equal(out.items[0].name, "Acme Logistics");
-  });
-  test("search_opportunities open only, for an account", async () => {
-    const out = parse(await client.callTool({ name: "search_opportunities", arguments: { customerIds: ["001DEMO00000001AAA"], status: "open" } }));
-    assert.equal(out.count, 2);
+    assert.equal(out.items[0].internalNote, undefined);
   });
   test("search_contacts by email", async () => {
     const out = parse(await client.callTool({ name: "search_contacts", arguments: { email: "riley.chen@globex-bank.example" } }));
+    assert.equal(backendCalls.requests.at(-1).body.email, "riley.chen@globex-bank.example");
     assert.equal(out.items[0].title, "Head of Integration");
+    assert.equal(out.items[0].phone, undefined);
   });
   test("get_opportunity_stage_history", async () => {
-    const out = parse(await client.callTool({ name: "get_opportunity_stage_history", arguments: { opportunityIds: ["006DEMO00000003AAA"] } }));
+    const out = parse(await client.callTool({ name: "get_opportunity_stage_history", arguments: { opportunityIds: ["006000000000003AAA"] } }));
+    assert.deepEqual(backendCalls.requests.at(-1).body, { opportunityIds: ["006000000000003AAA"] });
     assert.equal(out.items[0].stages.length, 4);
   });
   test("search_contacts with no criteria returns a tool error", async () => {
@@ -280,10 +289,10 @@ describe("MCP tools (demo data)", () => {
   });
 });
 
-describe("MCP tools (live backend through client credentials)", () => {
+describe("Backend calls through client credentials", () => {
   let client;
   before(async () => {
-    client = await connect(liveUrl, await sign());
+    client = await connect(appUrl, await sign());
   });
   after(async () => {
     await client.close();
@@ -315,5 +324,174 @@ describe("MCP tools (live backend through client credentials)", () => {
   });
   test("the user's Asgardeo token is never sent to the backend", () => {
     for (const r of backendCalls.requests) assert.match(r.auth, /^Bearer be-token-\d+$/);
+  });
+  test("each backend call is logged with path, status, timing and record count, without bodies", async () => {
+    const lines = await captureBackendLogs(() =>
+      client.callTool({ name: "search_opportunities", arguments: { customerIds: ["001000000000001AAA"] } }),
+    );
+    const call = lines.find((l) => l.event === "backend.request");
+    assert.equal(call?.method, "POST");
+    assert.equal(call?.path, "/opportunities/search");
+    assert.equal(call?.status, 200);
+    assert.equal(call?.outcome, "ok");
+    assert.equal(call?.records, 1);
+    assert.equal(call?.retried, false);
+    assert.equal(typeof call?.ms, "number");
+    assert.ok(call?.correlationId);
+    const all = JSON.stringify(lines);
+    for (const leak of ["Live Opp", "o@example.com", "be-secret", "be-token-", "Basic "]) assert.ok(!all.includes(leak), leak);
+  });
+  test("a token refresh and 401 retry are logged, without the token or secret", async () => {
+    backendCalls.failNextWith401 = true;
+    const lines = await captureBackendLogs(() => client.callTool({ name: "search_customers", arguments: { name: "z" } }));
+    const events = lines.filter((l) => l.event.startsWith("backend.")).map((l) => `${l.event}:${l.outcome ?? l.status}`);
+    assert.deepEqual(events, ["backend.request:retrying_with_new_token", "backend.token:200", "backend.request:ok"]);
+    const token = lines.find((l) => l.event === "backend.token");
+    assert.ok(token.tokenUrl && token.expiresIn > 0);
+    assert.equal(lines.find((l) => l.event === "backend.request" && l.outcome === "ok").retried, true);
+    const all = JSON.stringify(lines);
+    for (const leak of ["be-secret", "be-token-", "Basic "]) assert.ok(!all.includes(leak), leak);
+  });
+});
+
+/** Runs fn while capturing JSON log lines written to stdout and stderr. */
+async function captureBackendLogs(fn) {
+  const lines = [];
+  const out = console.log;
+  const err = console.error;
+  const grab = (line) => { try { lines.push(JSON.parse(line)); } catch { /* not a log line */ } };
+  console.log = grab;
+  console.error = grab;
+  try {
+    await fn();
+    await new Promise((r) => setTimeout(r, 20));
+  } finally {
+    console.log = out;
+    console.error = err;
+  }
+  return lines;
+}
+
+describe("Request IDs", () => {
+  const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+  const withHeaders = (headers) => fetch(appUrl + MCP_PATH, { method: "POST", headers, body: "{}" });
+
+  /** Runs fn while capturing JSON log lines written to stdout and stderr. */
+  async function captureLogs(fn) {
+    const lines = [];
+    const out = console.log;
+    const err = console.error;
+    const grab = (line) => { try { lines.push(JSON.parse(line)); } catch { /* not a log line */ } };
+    console.log = grab;
+    console.error = grab;
+    try {
+      await fn();
+      await new Promise((r) => setTimeout(r, 20)); // let 'finish' handlers run
+    } finally {
+      console.log = out;
+      console.error = err;
+    }
+    return lines;
+  }
+
+  test("every response gets an X-Request-Id, even a 401", async () => {
+    const res = await withHeaders({ "Content-Type": "application/json" });
+    assert.equal(res.status, 401);
+    assert.match(res.headers.get("x-request-id") ?? "", UUID);
+  });
+  test("a valid incoming X-Request-Id (from the gateway) is reused", async () => {
+    const res = await withHeaders({ "Content-Type": "application/json", "X-Request-Id": "gw-1234abcd-5678" });
+    assert.equal(res.headers.get("x-request-id"), "gw-1234abcd-5678");
+  });
+  test("an invalid incoming X-Request-Id is replaced", async () => {
+    for (const bad of ["short", "has spaces in it", "x".repeat(200), "quote\"inject"]) {
+      const res = await withHeaders({ "Content-Type": "application/json", "X-Request-Id": bad });
+      assert.match(res.headers.get("x-request-id") ?? "", UUID, bad);
+    }
+  });
+  test("the same ID is in the access log, the auth log, the audit line and the backend call", async () => {
+    const id = "req-trace-0001";
+    const lines = await captureLogs(async () => {
+      const transport = new StreamableHTTPClientTransport(new URL(appUrl + MCP_PATH), {
+        requestInit: { headers: { Authorization: `Bearer ${await sign()}`, "X-Request-Id": id } },
+      });
+      const client = new Client({ name: "test", version: "1.0.0" });
+      await client.connect(transport);
+      await client.callTool({ name: "search_customers", arguments: { name: "acme" } });
+      await client.close();
+      await withHeaders({ "Content-Type": "application/json", "X-Request-Id": "req-trace-0002" }); // no token
+    });
+    assert.equal(backendCalls.requests.at(-1).correlationId, id, "backend correlationId header");
+    const audit = lines.find((l) => l.event === "tool.call");
+    assert.equal(audit?.requestId, id);
+    assert.equal(audit?.correlationId, id);
+    assert.ok(lines.some((l) => l.event === "http.request" && l.requestId === id && l.status === 200 && l.user && l.tokenId));
+    assert.ok(lines.some((l) => l.event === "http.request" && l.requestId === "req-trace-0002" && l.status === 401 && l.path === MCP_PATH));
+    for (const l of lines) assert.ok(!JSON.stringify(l).includes("Bearer "), "no tokens in logs");
+  });
+  test("health checks are not access-logged", async () => {
+    const lines = await captureLogs(() => fetch(appUrl + "/healthz"));
+    assert.equal(lines.filter((l) => l.event === "http.request").length, 0);
+  });
+});
+
+describe("Non-PII user and token references in logs", () => {
+  const USER_ID = "8f1c2a4e-5b6d-4e7f-9a0b-1c2d3e4f5a6b";
+
+  async function callAndCapture(token, name, args) {
+    const lines = [];
+    const out = console.log;
+    const err = console.error;
+    const grab = (line) => { try { lines.push(JSON.parse(line)); } catch { /* ignore */ } };
+    console.log = grab;
+    console.error = grab;
+    try {
+      const client = await connect(appUrl, token);
+      await client.callTool({ name, arguments: args });
+      await client.close();
+      await new Promise((r) => setTimeout(r, 20));
+    } finally {
+      console.log = out;
+      console.error = err;
+    }
+    return lines;
+  }
+
+  test("Asgardeo user ID (UUID sub) and jti are logged as user and tokenId", async () => {
+    const token = await sign({ jti: "tok-0123456789abcdef" }, { sub: USER_ID });
+    const lines = await callAndCapture(token, "search_customers", { name: "acme" });
+    const audit = lines.find((l) => l.event === "tool.call");
+    assert.equal(audit.user, USER_ID);
+    assert.equal(audit.tokenId, "tok-0123456789abcdef");
+    assert.equal(audit.client, CLIENT_ID);
+    const access = lines.find((l) => l.event === "http.request" && l.status === 200);
+    assert.equal(access.user, USER_ID);
+    assert.equal(access.tokenId, "tok-0123456789abcdef");
+  });
+  test("an email in sub is hashed, and no token or username is logged", async () => {
+    const token = await sign({}, { sub: "jane.doe@example.com" });
+    const lines = await callAndCapture(token, "search_customers", { name: "acme" });
+    const audit = lines.find((l) => l.event === "tool.call");
+    assert.match(audit.user, /^h:[0-9a-f]{16}$/);
+    assert.match(audit.tokenId, /^h:[0-9a-f]{16}$/, "no jti: hash of the token");
+    const all = JSON.stringify(lines);
+    for (const secret of ["jane.doe@example.com", "user@example.com", token]) assert.ok(!all.includes(secret), secret);
+  });
+  test("the same user gets the same reference across tokens", async () => {
+    const a = (await callAndCapture(await sign({}, { sub: "jane.doe@example.com" }), "search_customers", { name: "a" })).find((l) => l.event === "tool.call");
+    const b = (await callAndCapture(await sign({}, { sub: "jane.doe@example.com" }), "search_customers", { name: "b" })).find((l) => l.event === "tool.call");
+    assert.equal(a.user, b.user);
+  });
+  test("personal-data arguments are redacted, IDs and filters are kept", async () => {
+    const token = await sign({}, { sub: USER_ID });
+    const contacts = await callAndCapture(token, "search_contacts", { email: "riley.chen@globex-bank.example", name: "Riley" });
+    const c = contacts.find((l) => l.event === "tool.call");
+    assert.deepEqual(c.args, { email: "[redacted]", name: "[redacted]" });
+    assert.ok(!JSON.stringify(contacts).includes("riley.chen@globex-bank.example"));
+    const customers = await callAndCapture(token, "search_customers", { ownerEmails: ["o@example.com", "p@example.com"], salesRegions: ["EMEA"], ids: ["001000000000001AAA"] });
+    const cu = customers.find((l) => l.event === "tool.call");
+    assert.equal(cu.args.ownerEmails, "[2 redacted]");
+    assert.deepEqual(cu.args.salesRegions, ["EMEA"]);
+    assert.deepEqual(cu.args.ids, ["001000000000001AAA"]);
   });
 });

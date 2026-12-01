@@ -51,7 +51,6 @@ export interface StageHistoryFilter {
 export type SalesRecord = Record<string, unknown>;
 
 export interface SalesBackend {
-  readonly name: "mock" | "live";
   searchCustomers(filter: CustomersFilter, correlationId: string): Promise<SalesRecord[]>;
   searchContacts(filter: ContactFilter, correlationId: string): Promise<SalesRecord[]>;
   searchOpportunities(filter: OpportunityFilter, correlationId: string): Promise<SalesRecord[]>;

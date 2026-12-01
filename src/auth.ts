@@ -8,6 +8,7 @@
 // OAuth for the MCP endpoint: protected-resource metadata (RFC 9728) and validation of
 // Asgardeo access tokens (JWT) on every request.
 
+import { createHash } from "node:crypto";
 import type { RequestHandler, Router } from "express";
 import express from "express";
 import { createRemoteJWKSet, errors, jwtVerify, type JWTPayload } from "jose";
@@ -17,10 +18,35 @@ import { log } from "./log.js";
 
 /** The signed-in user, taken from validated token claims. Attached to AuthInfo.extra.user. */
 export interface UserIdentity {
+  /** Raw subject; used for per-user rate limiting, never logged. */
   sub: string;
-  username: string | undefined;
-  email: string | undefined;
+  /** Loggable, non-PII user reference: the Asgardeo user ID, or a hash if sub is not an opaque ID. */
+  userRef: string;
+  /** Loggable token reference: jti, or a hash of the token. Links all calls made with one token. */
+  tokenId: string;
+  /** OAuth client the token was issued to (azp / client_id). */
+  clientId: string | undefined;
   groups: string[];
+}
+
+const OPAQUE_ID = /^[A-Za-z0-9._:-]{8,128}$/;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Non-PII reference to a user for logs. Asgardeo's sub is the user ID (a UUID) by default, which
+ * is kept as is so it can be looked up in the Asgardeo console. If the app's subject attribute is
+ * set to email or username, the value is hashed instead.
+ */
+export function userRef(sub: string): string {
+  return UUID.test(sub) ? sub : `h:${createHash("sha256").update(sub).digest("hex").slice(0, 16)}`;
+}
+
+/** Non-secret reference to an access token for logs: its jti, or a hash of the token. */
+function tokenRef(payload: JWTPayload, token: string): string {
+  const jti = payload.jti;
+  return typeof jti === "string" && OPAQUE_ID.test(jti)
+    ? jti
+    : `h:${createHash("sha256").update(token).digest("hex").slice(0, 16)}`;
 }
 
 function claimString(payload: JWTPayload, name: string): string | undefined {
@@ -114,20 +140,21 @@ export function requireToken(auth: AuthConfig): RequestHandler {
     const scopes = claimList(payload, "scope");
     const missing = auth.requiredScopes.filter((s) => !scopes.includes(s));
     if (missing.length) {
-      log.warn("auth.insufficient_scope", { sub: payload.sub, missing });
+      log.warn("auth.insufficient_scope", { user: userRef(payload.sub as string), missing });
       return reject(res, 403, "insufficient_scope");
     }
 
     const groups = claimList(payload, auth.groupsClaim);
     if (auth.requiredGroups.length && !auth.requiredGroups.some((g) => groups.includes(g))) {
-      log.warn("auth.group_denied", { sub: payload.sub });
+      log.warn("auth.group_denied", { user: userRef(payload.sub as string) });
       return reject(res, 403, "insufficient_scope", "user is not in a group allowed to use this server");
     }
 
     const user: UserIdentity = {
       sub: payload.sub as string,
-      username: claimString(payload, "username"),
-      email: claimString(payload, "email"),
+      userRef: userRef(payload.sub as string),
+      tokenId: tokenRef(payload, token),
+      clientId: authorizedParty,
       groups,
     };
     const authInfo: AuthInfo = {

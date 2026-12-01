@@ -15,6 +15,7 @@ import type { SalesBackend } from "./backend/types.js";
 import type { Config } from "./config.js";
 import { log } from "./log.js";
 import { RateLimiter } from "./rateLimit.js";
+import { requestContext } from "./requestContext.js";
 import { registerTools } from "./tools.js";
 
 export const SERVER_NAME = "sales-mcp";
@@ -33,19 +34,18 @@ export function createApp(config: Config, backend: SalesBackend): Express {
 
   const rateLimiter = new RateLimiter(config.rateLimitPerMinute);
 
+  // First, so every later log line (auth, tools, errors) carries the request ID.
+  app.use(requestContext());
+
   app.get("/healthz", (_req, res) => {
-    res.json({ status: "ok", backend: backend.name, auth: config.auth ? "on" : "off" });
+    res.json({ status: "ok" });
   });
 
   // The gateway may forward the public path (/<component>-<endpoint>/mcp) or strip it to /mcp.
-  const mcpPaths = [...new Set(["/mcp", ...(config.auth ? [config.auth.resource.pathname.replace(/\/$/, "") || "/mcp"] : [])])];
+  const mcpPaths = [...new Set(["/mcp", config.auth.resource.pathname.replace(/\/$/, "") || "/mcp"])];
 
-  if (config.auth) {
-    app.use(metadataRouter(config.auth));
-    app.use(mcpPaths, requireToken(config.auth));
-  } else {
-    log.warn("auth.disabled", { message: "AUTH_DISABLED=true: the MCP endpoint accepts requests without a token" });
-  }
+  app.use(metadataRouter(config.auth));
+  app.use(mcpPaths, requireToken(config.auth));
 
   app.post(mcpPaths, express.json({ limit: "1mb" }), async (req, res) => {
     const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION }, { instructions: INSTRUCTIONS });

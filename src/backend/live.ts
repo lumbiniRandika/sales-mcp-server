@@ -26,7 +26,6 @@ interface CachedToken {
 }
 
 export class LiveBackend implements SalesBackend {
-  readonly name = "live" as const;
   private token: CachedToken | undefined;
   private pendingToken: Promise<string> | undefined;
 
@@ -60,6 +59,7 @@ export class LiveBackend implements SalesBackend {
   }
 
   private async fetchToken(): Promise<string> {
+    const started = Date.now();
     const body = new URLSearchParams({ grant_type: "client_credentials" });
     if (this.config.scopes) body.set("scope", this.config.scopes);
     const basic = Buffer.from(`${encodeURIComponent(this.config.clientId)}:${encodeURIComponent(this.config.clientSecret)}`).toString("base64");
@@ -72,21 +72,27 @@ export class LiveBackend implements SalesBackend {
         signal: AbortSignal.timeout(this.config.timeoutMs),
       });
     } catch (error) {
-      log.error("backend.token_request_failed", { message: error instanceof Error ? error.message : String(error) });
+      const timedOut = error instanceof Error && error.name === "TimeoutError";
+      log.error("backend.token_request_failed", { tokenUrl: this.config.tokenUrl, timedOut, ms: Date.now() - started, message: error instanceof Error ? error.message : String(error) });
       throw new BackendError("Could not reach the backend token endpoint");
     }
     if (!response.ok) {
-      log.error("backend.token_rejected", { status: response.status });
+      // 400/401: wrong client ID or secret, or a scope the application may not request.
+      log.error("backend.token_rejected", { tokenUrl: this.config.tokenUrl, status: response.status, ms: Date.now() - started });
+      await response.body?.cancel();
       throw new BackendError("The backend rejected the server's credentials", response.status);
     }
     const json = (await response.json().catch(() => ({}))) as { access_token?: unknown; expires_in?: unknown };
     if (typeof json.access_token !== "string" || !json.access_token) {
+      log.error("backend.token_invalid", { tokenUrl: this.config.tokenUrl, status: response.status });
       throw new BackendError("The backend token response had no access_token");
     }
     const lifetimeSeconds = typeof json.expires_in === "number" && json.expires_in > 0 ? json.expires_in : 300;
     // Refresh 60 s early (or at half-life for very short tokens).
     const margin = Math.min(60, lifetimeSeconds / 2);
     this.token = { value: json.access_token, expiresAt: Date.now() + (lifetimeSeconds - margin) * 1000 };
+    // Never the token itself.
+    log.info("backend.token", { tokenUrl: this.config.tokenUrl, status: response.status, expiresIn: lifetimeSeconds, ms: Date.now() - started });
     return json.access_token;
   }
 
@@ -114,18 +120,26 @@ export class LiveBackend implements SalesBackend {
 
     // A token revoked or expired early: refresh once and retry.
     if (response.status === 401 && !retried) {
+      log.warn("backend.request", { method: "POST", path, correlationId, status: 401, ms: Date.now() - started, outcome: "retrying_with_new_token" });
       await response.body?.cancel();
       return this.post(path, payload, correlationId, true);
     }
 
-    log.info("backend.request", { path, correlationId, status: response.status, ms: Date.now() - started });
+    const ms = Date.now() - started;
     if (!response.ok) {
+      log.warn("backend.request", { method: "POST", path, correlationId, status: response.status, ms, retried, outcome: "error" });
       await response.body?.cancel();
       if (response.status === 400) throw new BackendError("The sales backend rejected the search criteria", 400);
       throw new BackendError(`The sales backend returned an error (HTTP ${response.status})`, response.status);
     }
     const json: unknown = await response.json().catch(() => undefined);
-    if (!Array.isArray(json)) throw new BackendError("The sales backend returned an unexpected response");
-    return json.filter((item): item is SalesRecord => !!item && typeof item === "object" && !Array.isArray(item));
+    if (!Array.isArray(json)) {
+      log.error("backend.request", { method: "POST", path, correlationId, status: response.status, ms, retried, outcome: "unexpected_response" });
+      throw new BackendError("The sales backend returned an unexpected response");
+    }
+    const records = json.filter((item): item is SalesRecord => !!item && typeof item === "object" && !Array.isArray(item));
+    // Request and response bodies are not logged: they hold customer data.
+    log.info("backend.request", { method: "POST", path, correlationId, status: response.status, ms, retried, outcome: "ok", records: records.length });
+    return records;
   }
 }

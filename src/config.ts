@@ -30,7 +30,6 @@ export interface AuthConfig {
 }
 
 export interface BackendConfig {
-  mode: "mock" | "live";
   baseUrl: string;
   tokenUrl: string;
   clientId: string;
@@ -41,8 +40,7 @@ export interface BackendConfig {
 
 export interface Config {
   port: number;
-  /** null when AUTH_DISABLED=true (local testing only). */
-  auth: AuthConfig | null;
+  auth: AuthConfig;
   backend: BackendConfig;
   /** Upper bound for the number of records a tool returns. */
   maxResults: number;
@@ -103,9 +101,8 @@ export function prefixedMetadataUrl(resource: URL): URL {
   return new URL(".well-known/oauth-protected-resource", resource);
 }
 
-function loadAuth(env: Env): AuthConfig | null {
-  if (str(env, "AUTH_DISABLED") === "true") return null;
-  const context = "(or set AUTH_DISABLED=true for local testing only)";
+function loadAuth(env: Env): AuthConfig {
+  const context = "(Asgardeo authentication)";
   // http is accepted only for localhost (tests and local development).
   const base = required(env, "ASGARDEO_BASE_URL", context).replace(/\/+$/, "");
   const baseUrl = httpsUrl("ASGARDEO_BASE_URL", base, isLocalhost(base));
@@ -133,19 +130,13 @@ function loadAuth(env: Env): AuthConfig | null {
 }
 
 function loadBackend(env: Env): BackendConfig {
-  const mode = str(env, "BACKEND_MODE") ?? "mock";
-  if (mode !== "mock" && mode !== "live") throw new ConfigError(`BACKEND_MODE must be "mock" or "live", got "${mode}"`);
   const timeoutMs = int(env, "BACKEND_TIMEOUT_MS", 15000, 1000, 120000);
-  if (mode === "mock") {
-    return { mode, baseUrl: "", tokenUrl: "", clientId: "", clientSecret: "", scopes: "", timeoutMs };
-  }
-  const context = "when BACKEND_MODE=live";
+  const context = "(sales entity service)";
   const baseUrl = required(env, "BACKEND_BASE_URL", context).replace(/\/+$/, "");
   const tokenUrl = required(env, "BACKEND_TOKEN_URL", context);
   httpsUrl("BACKEND_BASE_URL", baseUrl, isLocalhost(baseUrl));
   httpsUrl("BACKEND_TOKEN_URL", tokenUrl, isLocalhost(tokenUrl));
   return {
-    mode,
     baseUrl,
     tokenUrl,
     clientId: required(env, "BACKEND_CLIENT_ID", context),

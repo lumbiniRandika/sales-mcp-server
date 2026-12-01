@@ -7,11 +7,29 @@
 
 // One JSON object per line on stdout/stderr, so platform log collectors can parse it.
 // Never pass tokens, secrets or returned records to these functions.
+// Lines written while a request is being handled carry its requestId automatically.
+
+import { AsyncLocalStorage } from "node:async_hooks";
 
 type Fields = Record<string, unknown>;
 
+/** Request-scoped context; set by the requestContext middleware (requestContext.ts). */
+export const requestScope = new AsyncLocalStorage<{ requestId: string }>();
+
+/** The current request's ID, or undefined outside a request. */
+export function currentRequestId(): string | undefined {
+  return requestScope.getStore()?.requestId;
+}
+
 function write(level: "info" | "warn" | "error", event: string, fields: Fields): void {
-  const line = JSON.stringify({ time: new Date().toISOString(), level, event, ...fields });
+  const requestId = currentRequestId();
+  const line = JSON.stringify({
+    time: new Date().toISOString(),
+    level,
+    event,
+    ...(requestId ? { requestId } : {}),
+    ...fields,
+  });
   if (level === "info") console.log(line);
   else console.error(line);
 }
