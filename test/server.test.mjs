@@ -354,6 +354,29 @@ describe("Backend calls through client credentials", () => {
   });
 });
 
+describe("Backend network failures", () => {
+  test("an unreachable backend is logged with the underlying cause", async () => {
+    const config = loadConfig(env({ BACKEND_BASE_URL: "http://127.0.0.1:1/sales" }));
+    const backend = new LiveBackend(config.backend, async (url, init) => {
+      if (String(url) === config.backend.tokenUrl) return fetch(url, init);
+      const err = new TypeError("fetch failed");
+      err.cause = Object.assign(new Error("getaddrinfo ENOTFOUND sales.example"), { code: "ENOTFOUND", hostname: "sales.example" });
+      throw err;
+    });
+    let thrown;
+    const lines = await captureBackendLogs(async () => {
+      thrown = await backend.searchCustomers({ name: "x", limit: 1, offset: 0 }, "corr-net-0001").catch((e) => e);
+    });
+    assert.equal(thrown?.message, "Could not reach the sales backend");
+    const failed = lines.find((l) => l.event === "backend.request_failed");
+    assert.equal(failed?.causeCode, "ENOTFOUND");
+    assert.equal(failed?.causeHost, "sales.example");
+    assert.equal(failed?.url, "http://127.0.0.1:1/sales/customer-search");
+    assert.equal(failed?.correlationId, "corr-net-0001");
+    assert.ok(!JSON.stringify(lines).includes("be-secret"));
+  });
+});
+
 /** Runs fn while capturing JSON log lines written to stdout and stderr. */
 async function captureBackendLogs(fn) {
   const lines = [];

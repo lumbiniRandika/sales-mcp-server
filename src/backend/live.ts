@@ -20,6 +20,26 @@ import {
   type StageHistoryFilter,
 } from "./types.js";
 
+/**
+ * Node's fetch reports every network failure as "fetch failed"; the reason (DNS, refused
+ * connection, TLS certificate, reset) is in error.cause. Returned for logs, never to users.
+ */
+export function describeFetchError(error: unknown): Record<string, unknown> {
+  if (!(error instanceof Error)) return { message: String(error) };
+  const cause = (error as { cause?: unknown }).cause as { code?: unknown; message?: unknown; hostname?: unknown } | undefined;
+  return {
+    error: error.name,
+    message: error.message,
+    ...(cause && typeof cause === "object"
+      ? {
+          causeCode: typeof cause.code === "string" ? cause.code : undefined, // e.g. ENOTFOUND, ECONNREFUSED, UNABLE_TO_VERIFY_LEAF_SIGNATURE
+          causeMessage: typeof cause.message === "string" ? cause.message : undefined,
+          causeHost: typeof cause.hostname === "string" ? cause.hostname : undefined,
+        }
+      : {}),
+  };
+}
+
 interface CachedToken {
   value: string;
   expiresAt: number;
@@ -73,7 +93,7 @@ export class LiveBackend implements SalesBackend {
       });
     } catch (error) {
       const timedOut = error instanceof Error && error.name === "TimeoutError";
-      log.error("backend.token_request_failed", { tokenUrl: this.config.tokenUrl, timedOut, ms: Date.now() - started, message: error instanceof Error ? error.message : String(error) });
+      log.error("backend.token_request_failed", { tokenUrl: this.config.tokenUrl, timedOut, ms: Date.now() - started, ...describeFetchError(error) });
       throw new BackendError("Could not reach the backend token endpoint");
     }
     if (!response.ok) {
@@ -114,7 +134,14 @@ export class LiveBackend implements SalesBackend {
       });
     } catch (error) {
       const timedOut = error instanceof Error && error.name === "TimeoutError";
-      log.error("backend.request_failed", { path, correlationId, timedOut, message: error instanceof Error ? error.message : String(error) });
+      log.error("backend.request_failed", {
+        method: "POST",
+        url: `${this.config.baseUrl}${path}`,
+        correlationId,
+        timedOut,
+        ms: Date.now() - started,
+        ...describeFetchError(error),
+      });
       throw new BackendError(timedOut ? "The sales backend did not respond in time" : "Could not reach the sales backend");
     }
 
