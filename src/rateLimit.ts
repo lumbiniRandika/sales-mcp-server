@@ -33,3 +33,27 @@ export class RateLimiter {
     }
   }
 }
+
+/**
+ * Per-user cap on tool calls per UTC day. In memory, so it applies per replica; with N replicas a
+ * user can make up to N times the limit until a shared counter replaces it.
+ */
+export class DailyLimiter {
+  private day = "";
+  private readonly counts = new Map<string, number>();
+
+  constructor(private readonly perDay: number, private readonly now: () => number = Date.now) {}
+
+  /** Records one call for the key; returns false when the key is over its daily limit. */
+  allow(key: string): boolean {
+    if (this.perDay <= 0) return true;
+    const today = new Date(this.now()).toISOString().slice(0, 10);
+    if (today !== this.day) {
+      this.day = today;
+      this.counts.clear();
+    }
+    const count = (this.counts.get(key) ?? 0) + 1;
+    this.counts.set(key, count);
+    return count <= this.perDay;
+  }
+}

@@ -5,7 +5,7 @@
   "description": "Remote MCP server (Streamable HTTP) that gives Claude read-only sales data from the Choreo sales entity service, secured with Asgardeo",
   "type": "module",
   "engines": {
-    "node": ">=22"
+    "node": ">=24"
   },
   "main": "dist/index.js",
   "scripts": {
@@ -24,5 +24,8 @@
     "@types/express": "5.0.6",
     "@types/node": "24.19.4",
     "typescript": "5.9.3"
+  },
+  "overrides": {
+    "cross-spawn": "7.1.2"
   }
 }

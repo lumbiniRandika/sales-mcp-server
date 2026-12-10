@@ -6,15 +6,28 @@
 // You may not alter or remove any copyright or other notice from copies of this content.
 
 // Client for the sales entity service exposed through Choreo. Authenticates as the MCP
-// server's own application (OAuth 2.0 client credentials); the user's token is never sent.
+// server's own application (OAuth 2.0 client credentials); the user's Asgardeo token is never sent.
+// In user mode (SF_AUTH_MODE=user) it calls the /as-user routes and adds the user's Salesforce
+// token, obtained by token exchange, as X-Salesforce-Token, so Salesforce applies that user's access.
 
 import type { BackendConfig } from "../config.js";
 import { log } from "../log.js";
 import {
   BackendError,
+  type BackendRequest,
+  type ReportSearchFilter,
+  SALESFORCE_FIELD_ACCESS,
+  SALESFORCE_TOKEN_REJECTED,
+  SalesforceFieldAccessError,
+  SalesforceTokenRejectedError,
+  type ActivityFilter,
   type ContactFilter,
   type CustomersFilter,
+  type LineItemFilter,
+  type OpportunityContactFilter,
   type OpportunityFilter,
+  type RecentRecordsFilter,
+  type SalesSearchFilter,
   type SalesBackend,
   type SalesRecord,
   type StageHistoryFilter,
@@ -40,6 +53,8 @@ export function describeFetchError(error: unknown): Record<string, unknown> {
   };
 }
 
+const userModeOnly = () => new BackendError("Only available when the server reads Salesforce as the signed-in user");
+
 interface CachedToken {
   value: string;
   expiresAt: number;
@@ -51,20 +66,59 @@ export class LiveBackend implements SalesBackend {
 
   constructor(private readonly config: BackendConfig, private readonly fetchImpl: typeof fetch = fetch) {}
 
-  searchCustomers(filter: CustomersFilter, correlationId: string) {
-    return this.post("/customer-search", filter, correlationId);
+  searchCustomers(filter: CustomersFilter, req: BackendRequest) {
+    return this.post("/customer-search", filter, req);
   }
 
-  searchContacts(filter: ContactFilter, correlationId: string) {
-    return this.post("/contacts/search", filter, correlationId);
+  searchContacts(filter: ContactFilter, req: BackendRequest) {
+    return this.post("/contacts/search", filter, req);
   }
 
-  searchOpportunities(filter: OpportunityFilter, correlationId: string) {
-    return this.post("/opportunities/search", filter, correlationId);
+  searchOpportunities(filter: OpportunityFilter, req: BackendRequest) {
+    return this.post("/opportunities/search", filter, req);
   }
 
-  searchStageHistory(filter: StageHistoryFilter, correlationId: string) {
-    return this.post("/opportunities/stage-history/search", filter, correlationId);
+  searchStageHistory(filter: StageHistoryFilter, req: BackendRequest) {
+    return this.post("/opportunities/stage-history/search", filter, req);
+  }
+
+  searchLineItems(filter: LineItemFilter, req: BackendRequest) {
+    return this.post("/opportunity-line-items/search", filter, req);
+  }
+
+  searchOpportunityContacts(filter: OpportunityContactFilter, req: BackendRequest) {
+    return this.post("/opportunity-contacts/search", filter, req);
+  }
+
+  searchActivities(filter: ActivityFilter, req: BackendRequest) {
+    return this.post("/opportunities/activities/search", filter, req);
+  }
+
+  salesforceIdentity(req: BackendRequest) {
+    if (!this.config.requireSalesforceToken) return Promise.reject(userModeOnly());
+    // The entity service answers with one identity object, not a list.
+    return this.post("/whoami", {}, req, { single: true });
+  }
+
+  accessCheck(req: BackendRequest) {
+    if (!this.config.requireSalesforceToken) return Promise.reject(userModeOnly());
+    return this.post("/access-check", {}, req, { single: true });
+  }
+
+  recentRecords(filter: RecentRecordsFilter, req: BackendRequest) {
+    if (!this.config.requireSalesforceToken) return Promise.reject(userModeOnly());
+    return this.post("/recent", filter, req);
+  }
+
+  searchSales(filter: SalesSearchFilter, req: BackendRequest) {
+    if (!this.config.requireSalesforceToken) return Promise.reject(userModeOnly());
+    // One object grouping the matches by entity.
+    return this.post("/search", filter, req, { single: true });
+  }
+
+  searchReports(filter: ReportSearchFilter, req: BackendRequest) {
+    if (!this.config.requireSalesforceToken) return Promise.reject(userModeOnly());
+    return this.post("/reports/search", filter, req);
   }
 
   /** Returns a cached access token, fetching a new one shortly before expiry. One fetch at a time. */
@@ -116,7 +170,16 @@ export class LiveBackend implements SalesBackend {
     return json.access_token;
   }
 
-  private async post(path: string, payload: unknown, correlationId: string, retried = false): Promise<SalesRecord[]> {
+  private async post(
+    route: string, payload: unknown, req: BackendRequest, opts: { single?: boolean } = {}, retried = false,
+  ): Promise<SalesRecord[]> {
+    const { correlationId, salesforceToken } = req;
+    // Fail closed: in user mode a request without the user's Salesforce token is never sent.
+    if (this.config.requireSalesforceToken && !salesforceToken) {
+      log.error("backend.request", { path: route, correlationId, outcome: "missing_salesforce_token" });
+      throw new BackendError("Could not verify your Salesforce access");
+    }
+    const path = `${this.config.pathPrefix}${route}`;
     const token = await this.accessToken(retried);
     const started = Date.now();
     let response: Response;
@@ -128,6 +191,7 @@ export class LiveBackend implements SalesBackend {
           Accept: "application/json",
           Authorization: `Bearer ${token}`,
           correlationId,
+          ...(this.config.requireSalesforceToken && salesforceToken ? { "X-Salesforce-Token": salesforceToken } : {}),
         },
         body: JSON.stringify(payload),
         signal: AbortSignal.timeout(this.config.timeoutMs),
@@ -145,21 +209,45 @@ export class LiveBackend implements SalesBackend {
       throw new BackendError(timedOut ? "The sales backend did not respond in time" : "Could not reach the sales backend");
     }
 
-    // A token revoked or expired early: refresh once and retry.
-    if (response.status === 401 && !retried) {
-      log.warn("backend.request", { method: "POST", path, correlationId, status: 401, ms: Date.now() - started, outcome: "retrying_with_new_token" });
-      await response.body?.cancel();
-      return this.post(path, payload, correlationId, true);
+    if (response.status === 401) {
+      // The entity service marks a rejected user token with a code; anything else is the gateway
+      // rejecting the server's own token.
+      const body = (await response.json().catch(() => undefined)) as { code?: unknown } | undefined;
+      if (this.config.requireSalesforceToken && body?.code === SALESFORCE_TOKEN_REJECTED) {
+        log.warn("backend.request", { method: "POST", path, correlationId, status: 401, ms: Date.now() - started, retried, outcome: "salesforce_token_rejected" });
+        throw new SalesforceTokenRejectedError();
+      }
+      // The server's token was revoked or expired early: refresh once and retry.
+      if (!retried) {
+        log.warn("backend.request", { method: "POST", path, correlationId, status: 401, ms: Date.now() - started, outcome: "retrying_with_new_token" });
+        return this.post(route, payload, req, opts, true);
+      }
+      log.warn("backend.request", { method: "POST", path, correlationId, status: 401, ms: Date.now() - started, retried, outcome: "error" });
+      throw new BackendError("The sales backend returned an error (HTTP 401)", 401);
     }
 
     const ms = Date.now() - started;
+    if (response.status === 403 && this.config.requireSalesforceToken) {
+      const body = (await response.json().catch(() => undefined)) as { code?: unknown; missing?: unknown } | undefined;
+      if (body?.code === SALESFORCE_FIELD_ACCESS) {
+        // Salesforce metadata (an API name), but shown to the model: keep only API-name characters.
+        const missing = typeof body.missing === "string"
+          ? body.missing.replace(/[^A-Za-z0-9_. ()]/g, "").slice(0, 120) || undefined
+          : undefined;
+        log.warn("backend.request", { method: "POST", path, correlationId, status: 403, ms, retried, outcome: "salesforce_field_access", missing });
+        throw new SalesforceFieldAccessError(missing);
+      }
+      log.warn("backend.request", { method: "POST", path, correlationId, status: 403, ms, retried, outcome: "error" });
+      throw new BackendError("The sales backend returned an error (HTTP 403)", 403);
+    }
     if (!response.ok) {
       log.warn("backend.request", { method: "POST", path, correlationId, status: response.status, ms, retried, outcome: "error" });
       await response.body?.cancel();
       if (response.status === 400) throw new BackendError("The sales backend rejected the search criteria", 400);
       throw new BackendError(`The sales backend returned an error (HTTP ${response.status})`, response.status);
     }
-    const json: unknown = await response.json().catch(() => undefined);
+    let json: unknown = await response.json().catch(() => undefined);
+    if (opts.single && json && typeof json === "object" && !Array.isArray(json)) json = [json];
     if (!Array.isArray(json)) {
       log.error("backend.request", { method: "POST", path, correlationId, status: response.status, ms, retried, outcome: "unexpected_response" });
       throw new BackendError("The sales backend returned an unexpected response");

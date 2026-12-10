@@ -88,7 +88,6 @@ export function requireToken(auth: AuthConfig): RequestHandler {
   const jwks = createRemoteJWKSet(auth.jwksUrl, { cacheMaxAge: 10 * 60 * 1000, timeoutDuration: 5000 });
   const scopeParam = auth.requiredScopes.length ? `, scope="${auth.requiredScopes.join(" ")}"` : "";
   const challenge = `Bearer resource_metadata="${auth.metadataUrl.href}"${scopeParam}`;
-  const audiences = [auth.resource.href, ...(auth.clientId ? [auth.clientId] : [])];
 
   const reject = (res: Parameters<RequestHandler>[1], status: 401 | 403, error?: string, description?: string) => {
     let header = challenge;
@@ -106,8 +105,13 @@ export function requireToken(auth: AuthConfig): RequestHandler {
     try {
       ({ payload } = await jwtVerify(token, jwks, {
         issuer: auth.issuer,
-        audience: audiences,
-        algorithms: ["RS256", "PS256", "ES256"],
+        // Asgardeo binds MCP tokens to the resource: aud holds the MCP URL (and the client ID).
+        audience: auth.resource.href,
+        // Asgardeo signs access tokens with RS256; nothing else is accepted (no "none", no HMAC).
+        algorithms: ["RS256"],
+        // RFC 9068 JWT access token; rejects ID tokens and other JWTs. Case-insensitive, and
+        // "application/at+jwt" is treated the same.
+        typ: "at+jwt",
         requiredClaims: ["exp", "sub"],
         clockTolerance: "30s",
       }));
@@ -128,11 +132,10 @@ export function requireToken(auth: AuthConfig): RequestHandler {
       return reject(res, 401, "invalid_token");
     }
 
-    // Asgardeo puts the client ID in aud (not the MCP identifier). A token whose aud is only the
-    // client is accepted only when it was also issued to that client (azp / client_id).
-    const tokenAudiences = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
+    // The token must also have been issued to the connector's own client: another Asgardeo app
+    // authorized for the same resource (dev, test, a CLI) is refused even though aud matches.
     const authorizedParty = claimString(payload, "azp") ?? claimString(payload, "client_id");
-    if (!tokenAudiences.includes(auth.resource.href) && (!auth.clientId || authorizedParty !== auth.clientId)) {
+    if (authorizedParty !== auth.clientId) {
       log.warn("auth.token_rejected", { code: "AZP_MISMATCH", aud: payload.aud, azp: authorizedParty });
       return reject(res, 401, "invalid_token");
     }

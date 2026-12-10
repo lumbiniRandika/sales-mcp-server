@@ -51,7 +51,19 @@ const server = app.listen(config.port, "0.0.0.0", () => {
       clientId: config.backend.clientId,
       scopes: config.backend.scopes || null,
       timeoutMs: config.backend.timeoutMs,
+      pathPrefix: config.backend.pathPrefix || null,
     },
+    // Consumer key and URL only; the consumer secret is never logged.
+    salesforceAuthMode: config.salesforceAuthMode,
+    salesforce: config.salesforce
+      ? {
+          tokenUrl: config.salesforce.tokenUrl,
+          clientId: config.salesforce.clientId,
+          subjectTokenType: config.salesforce.subjectTokenType,
+          scope: config.salesforce.scope,
+          tokenTtlSeconds: config.salesforce.tokenTtlSeconds,
+        }
+      : null,
     auth: {
       issuer: config.auth.issuer,
       resource: config.auth.resource.href,

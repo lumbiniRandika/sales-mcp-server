@@ -41,12 +41,13 @@ const backendCalls = { token: 0, requests: [], failNextWith401: false };
 
 async function sign(claims = {}, opts = {}) {
   let jwt = new SignJWT({ scope: "read_mcp", azp: CLIENT_ID, client_id: CLIENT_ID, username: "user@example.com", groups: ["sales"], ...claims })
-    .setProtectedHeader({ alg: "RS256", kid, typ: "at+jwt" })
+    .setProtectedHeader({ alg: "RS256", kid, typ: opts.typ ?? "at+jwt" })
     .setIssuer(opts.issuer ?? `${base}/oauth2/token`)
     .setSubject(opts.sub ?? "user-1")
     .setIssuedAt()
     .setExpirationTime(opts.exp ?? "10m");
-  if (opts.audience !== null) jwt = jwt.setAudience(opts.audience ?? CLIENT_ID);
+  // What Asgardeo issues for an MCP-server resource: aud = [client ID, MCP URL], azp = client ID.
+  if (opts.audience !== null) jwt = jwt.setAudience(opts.audience ?? [CLIENT_ID, RESOURCE]);
   return jwt.sign(privateKey);
 }
 
@@ -57,6 +58,7 @@ function env(extra = {}) {
     MCP_SCOPE: "read_mcp",
     ASGARDEO_CLIENT_ID: CLIENT_ID,
     RATE_LIMIT_PER_MINUTE: "1000",
+    DAILY_CALL_LIMIT: "100000",
     BACKEND_BASE_URL: beUrl,
     BACKEND_TOKEN_URL: `${beUrl}/oauth2/token`,
     BACKEND_CLIENT_ID: "be-client",
@@ -94,6 +96,11 @@ const BACKEND_DATA = {
   "/contacts/search": [{ id: "003000000000001AAA", name: "Riley Chen", email: "riley.chen@globex-bank.example", title: "Head of Integration", phone: "must not leak" }],
   "/opportunities/search": [{ id: "006000000000001AAA", name: "Live Opp", stageName: "Proposal", arr: 1, owner: { name: "O", email: "o@example.com", id: "005X", phone: "x" }, secretField: "must not leak" }],
   "/opportunities/stage-history/search": [{ opportunityId: "006000000000003AAA", stages: [{}, {}, {}, {}] }],
+  "/opportunity-line-items/search": [{ id: "00k000000000001AAA", name: "APIM Subscription", quantity: 1, totalPrice: 50000, commission: 7,
+    product: { id: "01t0", name: "API Manager", productCode: "APIM", family: "Subscription", engProductCode: "must not leak" } }],
+  "/opportunity-contacts/search": [{ contactId: "003000000000001AAA", name: "Riley Chen", role: "Decision Maker", isPrimary: true, phone: "must not leak" }],
+  "/opportunities/activities/search": [{ opportunityId: "006000000000001AAA", activities: Array.from({ length: 4 }, (_, i) =>
+    ({ id: `00T${i}`, type: "TASK", subject: `Call ${i}`, occurredAt: "2026-12-01T00:00:00Z", text: "must not leak" })) }],
 };
 
 before(async () => {
@@ -115,7 +122,7 @@ before(async () => {
     backendCalls.token += 1;
     res.json({ access_token: `be-token-${backendCalls.token}`, token_type: "Bearer", expires_in: 3600 });
   });
-  be.post(["/customer-search", "/contacts/search", "/opportunities/search", "/opportunities/stage-history/search"], (req, res) => {
+  be.post(Object.keys(BACKEND_DATA), (req, res) => {
     if (backendCalls.failNextWith401) {
       backendCalls.failNextWith401 = false;
       return res.status(401).json({ message: "expired" });
@@ -188,18 +195,39 @@ describe("token validation", () => {
     assert.match(header, /^Bearer resource_metadata="https:\/\/gateway\.example\.com\/sales-mcp-mcp\/\.well-known\/oauth-protected-resource"/);
     assert.match(header, /scope="read_mcp"/);
   });
-  test("aud = client ID and azp = client ID: accepted (what Asgardeo issues)", async () => {
+  test("aud = [client ID, MCP URL] and azp = client ID: accepted (what Asgardeo issues)", async () => {
     const res = await post(appUrl, await sign());
     assert.equal(res.status, 200);
   });
-  test("aud = MCP resource: accepted", async () => {
-    const res = await post(appUrl, await sign({ azp: "someone-else", client_id: "someone-else" }, { audience: RESOURCE }));
-    assert.equal(res.status, 200);
+  test("aud = client ID only (not bound to this resource): rejected", async () => {
+    const res = await post(appUrl, await sign({}, { audience: CLIENT_ID }));
+    assert.equal(res.status, 401);
   });
-  test("aud = client ID but azp is another client: rejected", async () => {
-    const res = await post(appUrl, await sign({ azp: "other-client", client_id: "other-client" }));
+  test("aud = MCP URL but issued to another client (azp): rejected", async () => {
+    const res = await post(appUrl, await sign({ azp: "other-client", client_id: "other-client" }, { audience: RESOURCE }));
     assert.equal(res.status, 401);
     assert.match(res.headers.get("www-authenticate"), /error="invalid_token"/);
+  });
+  test("no azp or client_id: rejected", async () => {
+    const res = await post(appUrl, await sign({ azp: undefined, client_id: undefined }));
+    assert.equal(res.status, 401);
+  });
+  test("typ other than at+jwt (e.g. an ID token, typ JWT): rejected", async () => {
+    const res = await post(appUrl, await sign({}, { typ: "JWT" }));
+    assert.equal(res.status, 401);
+  });
+  test("typ application/at+jwt: accepted (RFC 9068 equivalent)", async () => {
+    const res = await post(appUrl, await sign({}, { typ: "application/at+jwt" }));
+    assert.equal(res.status, 200);
+  });
+  test("HMAC-signed token (alg HS256): rejected by the algorithm allow-list", async () => {
+    const token = await new SignJWT({ scope: "read_mcp", azp: CLIENT_ID })
+      .setProtectedHeader({ alg: "HS256", kid, typ: "at+jwt" })
+      .setIssuer(`${base}/oauth2/token`).setSubject("user-1").setAudience([CLIENT_ID, RESOURCE])
+      .setIssuedAt().setExpirationTime("10m")
+      .sign(new TextEncoder().encode("a-shared-secret-that-is-long-enough-for-hs256"));
+    const res = await post(appUrl, token);
+    assert.equal(res.status, 401);
   });
   test("unrelated audience: rejected", async () => {
     const res = await post(appUrl, await sign({}, { audience: "https://other.example.com/api" }));
@@ -247,11 +275,13 @@ describe("MCP tools", () => {
     await client.close();
   });
 
-  test("lists the four read-only tools", async () => {
+  test("lists the read-only tools", async () => {
     const { tools } = await client.listTools();
     assert.deepEqual(tools.map((t) => t.name).sort(),
-      ["get_opportunity_stage_history", "search_contacts", "search_customers", "search_opportunities"]);
+      ["get_account_overview", "get_opportunity_overview", "get_opportunity_stage_history", "search_contacts", "search_customers",
+        "search_opportunities"]);
     for (const t of tools) assert.equal(t.annotations?.readOnlyHint, true);
+    assert.doesNotMatch(client.getInstructions(), /check_salesforce_access/, "integration mode has no access check");
   });
   test("search_customers by name", async () => {
     const out = parse(await client.callTool({ name: "search_customers", arguments: { name: "acme" } }));
@@ -261,6 +291,86 @@ describe("MCP tools", () => {
     assert.equal(out.count, 1);
     assert.equal(out.items[0].name, "Acme Logistics");
     assert.equal(out.items[0].internalNote, undefined);
+  });
+  test("ownerEmails: customerOwners on the synced copy, customerOwnersAnyRole when live", async () => {
+    await client.callTool({ name: "search_customers", arguments: { ownerEmails: ["owner@example.com"] } });
+    let body = backendCalls.requests.at(-1).body;
+    assert.deepEqual(body.customerOwners, ["owner@example.com"]);
+    assert.equal(body.customerOwnersAnyRole, undefined);
+    await client.callTool({ name: "search_customers", arguments: { ownerEmails: ["owner@example.com"], realTime: true } });
+    body = backendCalls.requests.at(-1).body;
+    assert.deepEqual(body.customerOwnersAnyRole, ["owner@example.com"], "the Salesforce path ignores customerOwners");
+    assert.equal(body.customerOwners, undefined);
+  });
+  test("get_recent_records and search_sales are user mode only", async () => {
+    const { tools } = await client.listTools();
+    for (const name of ["get_recent_records", "search_sales", "salesforce_whoami", "search_reports"]) {
+      assert.equal(tools.some((t) => t.name === name), false, name);
+    }
+  });
+  test("ownedByMe is not offered in integration mode", async () => {
+    const { tools } = await client.listTools();
+    for (const name of ["search_customers", "search_opportunities"]) {
+      assert.equal("ownedByMe" in tools.find((t) => t.name === name).inputSchema.properties, false, name);
+    }
+  });
+  test("get_account_overview: account, contacts and opportunities in one tool call", async () => {
+    const before = backendCalls.requests.length;
+    const out = parse(await client.callTool({ name: "get_account_overview", arguments: { accountId: "001000000000001AAA", limit: 5 } }));
+    const calls = backendCalls.requests.slice(before);
+    assert.deepEqual(calls.map((c) => c.path).sort(), ["/contacts/search", "/customer-search", "/opportunities/search"]);
+    const byPath = Object.fromEntries(calls.map((c) => [c.path, c.body]));
+    assert.deepEqual(byPath["/customer-search"].ids, ["001000000000001AAA"]);
+    assert.equal(byPath["/customer-search"].isRealTime, false);
+    assert.equal(byPath["/contacts/search"].accountId, "001000000000001AAA");
+    assert.equal(byPath["/contacts/search"].limit, 6);
+    assert.deepEqual(byPath["/opportunities/search"].customerIds, ["001000000000001AAA"]);
+    assert.equal(byPath["/opportunities/search"].isClosed, false, "open opportunities by default");
+    assert.equal(out.account.name, "Acme Logistics");
+    assert.equal(out.account.internalNote, undefined);
+    assert.equal(out.opportunities.status, "open");
+    assert.ok(Array.isArray(out.contacts.items));
+  });
+  test("get_opportunity_overview: opportunity, line items, contacts and latest activity in one tool call", async () => {
+    const before = backendCalls.requests.length;
+    const out = parse(await client.callTool({ name: "get_opportunity_overview",
+      arguments: { opportunityId: "006000000000001AAA", limit: 5, activityLimit: 2 } }));
+    const calls = backendCalls.requests.slice(before);
+    assert.deepEqual(calls.map((c) => c.path).sort(),
+      ["/opportunities/activities/search", "/opportunities/search", "/opportunity-contacts/search", "/opportunity-line-items/search"]);
+    const byPath = Object.fromEntries(calls.map((c) => [c.path, c.body]));
+    assert.deepEqual(byPath["/opportunities/search"].ids, ["006000000000001AAA"]);
+    assert.equal(byPath["/opportunity-line-items/search"].opportunityId, "006000000000001AAA");
+    assert.equal(byPath["/opportunity-line-items/search"].limit, 6);
+    assert.equal(byPath["/opportunity-contacts/search"].opportunityId, "006000000000001AAA");
+    assert.deepEqual(byPath["/opportunities/activities/search"].opportunityIds, ["006000000000001AAA"]);
+
+    assert.equal(out.opportunity.name, "Live Opp");
+    assert.equal(out.lineItems.items[0].commission, undefined, "commission is not returned");
+    assert.deepEqual(out.lineItems.items[0].product, { name: "API Manager", productCode: "APIM", family: "Subscription" });
+    assert.equal(out.contacts.items[0].role, "Decision Maker");
+    assert.equal(out.contacts.items[0].phone, undefined);
+    assert.equal(out.activities.count, 2);
+    assert.equal(out.activities.truncated, true);
+    assert.deepEqual(out.activities.items.map((a) => a.subject), ["Call 0", "Call 1"]);
+    assert.equal(out.activities.items[0].text, undefined);
+  });
+  test("get_opportunity_overview with activityLimit 0 skips the activity read", async () => {
+    const before = backendCalls.requests.length;
+    const out = parse(await client.callTool({ name: "get_opportunity_overview",
+      arguments: { opportunityId: "006000000000001AAA", activityLimit: 0 } }));
+    const paths = backendCalls.requests.slice(before).map((c) => c.path);
+    assert.equal(paths.includes("/opportunities/activities/search"), false);
+    assert.equal(out.activities, undefined);
+  });
+  test("get_account_overview rejects an ID that isn't a Salesforce ID", async () => {
+    let rejected = false;
+    try {
+      rejected = (await client.callTool({ name: "get_account_overview", arguments: { accountId: "acme" } })).isError === true;
+    } catch {
+      rejected = true;
+    }
+    assert.equal(rejected, true);
   });
   test("search_contacts by email", async () => {
     const out = parse(await client.callTool({ name: "search_contacts", arguments: { email: "riley.chen@globex-bank.example" } }));
@@ -302,7 +412,8 @@ describe("Backend calls through client credentials", () => {
     const out = parse(await client.callTool({ name: "search_opportunities", arguments: { customerIds: ["001000000000001AAA"], status: "open", limit: 5 } }));
     const call = backendCalls.requests.at(-1);
     assert.equal(call.path, "/opportunities/search");
-    assert.deepEqual(call.body, { customerIds: ["001000000000001AAA"], isClosed: false, limit: 5, offset: 0 });
+    // One more than the page size, so "truncated" can tell whether more results exist.
+    assert.deepEqual(call.body, { customerIds: ["001000000000001AAA"], isClosed: false, limit: 6, offset: 0 });
     assert.match(call.auth, /^Bearer be-token-\d+$/);
     assert.ok(call.correlationId);
     assert.equal(out.items[0].name, "Live Opp");
@@ -311,14 +422,14 @@ describe("Backend calls through client credentials", () => {
   });
   test("reuses the cached backend token", async () => {
     const before = backendCalls.token;
-    await client.callTool({ name: "search_customers", arguments: { name: "x" } });
+    await client.callTool({ name: "search_customers", arguments: { name: "xx" } });
     await client.callTool({ name: "search_contacts", arguments: { email: "a@example.com" } });
     assert.equal(backendCalls.token, before);
   });
   test("refreshes the backend token once on 401 and retries", async () => {
     const before = backendCalls.token;
     backendCalls.failNextWith401 = true;
-    const result = await client.callTool({ name: "search_customers", arguments: { name: "y" } });
+    const result = await client.callTool({ name: "search_customers", arguments: { name: "yy" } });
     assert.notEqual(result.isError, true);
     assert.equal(backendCalls.token, before + 1);
   });
@@ -343,7 +454,7 @@ describe("Backend calls through client credentials", () => {
   });
   test("a token refresh and 401 retry are logged, without the token or secret", async () => {
     backendCalls.failNextWith401 = true;
-    const lines = await captureBackendLogs(() => client.callTool({ name: "search_customers", arguments: { name: "z" } }));
+    const lines = await captureBackendLogs(() => client.callTool({ name: "search_customers", arguments: { name: "zz" } }));
     const events = lines.filter((l) => l.event.startsWith("backend.")).map((l) => `${l.event}:${l.outcome ?? l.status}`);
     assert.deepEqual(events, ["backend.request:retrying_with_new_token", "backend.token:200", "backend.request:ok"]);
     const token = lines.find((l) => l.event === "backend.token");
@@ -365,7 +476,7 @@ describe("Backend network failures", () => {
     });
     let thrown;
     const lines = await captureBackendLogs(async () => {
-      thrown = await backend.searchCustomers({ name: "x", limit: 1, offset: 0 }, "corr-net-0001").catch((e) => e);
+      thrown = await backend.searchCustomers({ name: "x", limit: 1, offset: 0 }, { correlationId: "corr-net-0001" }).catch((e) => e);
     });
     assert.equal(thrown?.message, "Could not reach the sales backend");
     const failed = lines.find((l) => l.event === "backend.request_failed");
@@ -501,8 +612,8 @@ describe("Non-PII user and token references in logs", () => {
     for (const secret of ["jane.doe@example.com", "user@example.com", token]) assert.ok(!all.includes(secret), secret);
   });
   test("the same user gets the same reference across tokens", async () => {
-    const a = (await callAndCapture(await sign({}, { sub: "jane.doe@example.com" }), "search_customers", { name: "a" })).find((l) => l.event === "tool.call");
-    const b = (await callAndCapture(await sign({}, { sub: "jane.doe@example.com" }), "search_customers", { name: "b" })).find((l) => l.event === "tool.call");
+    const a = (await callAndCapture(await sign({}, { sub: "jane.doe@example.com" }), "search_customers", { name: "aa" })).find((l) => l.event === "tool.call");
+    const b = (await callAndCapture(await sign({}, { sub: "jane.doe@example.com" }), "search_customers", { name: "bb" })).find((l) => l.event === "tool.call");
     assert.equal(a.user, b.user);
   });
   test("personal-data arguments are redacted, IDs and filters are kept", async () => {
