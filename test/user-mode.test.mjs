@@ -5,7 +5,7 @@
 // herein in any form is strictly forbidden, unless permitted by WSO2 expressly.
 // You may not alter or remove any copyright or other notice from copies of this content.
 
-// SF_AUTH_MODE=user: the server exchanges the caller's Asgardeo token at a (fake) Salesforce token
+// The server exchanges the caller's Asgardeo token at a (fake) Salesforce token
 // endpoint and sends the resulting user token to the (fake) entity service's /as-user routes.
 
 import { after, before, describe, test } from "node:test";
@@ -64,7 +64,6 @@ function env(extra = {}) {
     BACKEND_TOKEN_URL: `${fakeUrl}/oauth2/token`,
     BACKEND_CLIENT_ID: "be-client",
     BACKEND_CLIENT_SECRET: "be-secret",
-    SF_AUTH_MODE: "user",
     SF_TOKEN_URL: `${fakeUrl}/services/oauth2/token`,
     SF_CLIENT_ID: "sf-consumer-key",
     SF_CLIENT_SECRET: SF_SECRET,
@@ -177,7 +176,7 @@ before(async () => {
     }));
     res.json(rows.slice(0, req.body.limit));
   });
-  // Integration-user routes must never be called in user mode.
+  // Integration-user routes must never be called.
   fake.post("/customer-search", (req, res) => {
     backend.requests.push({ path: req.path });
     res.json([]);
@@ -192,28 +191,26 @@ after(() => {
   for (const s of servers) s.close();
 });
 
-describe("user-mode configuration", () => {
+describe("Salesforce configuration", () => {
   test("requires the Salesforce settings", () => {
     assert.throws(() => loadConfig(env({ SF_TOKEN_URL: "" })), /SF_TOKEN_URL is required/);
     assert.throws(() => loadConfig(env({ SF_CLIENT_SECRET: "" })), /SF_CLIENT_SECRET is required/);
     assert.throws(() => loadConfig(env({ ASGARDEO_CLIENT_ID: "" })), /ASGARDEO_CLIENT_ID is required/);
   });
-  test("rejects unknown modes, token types and non-token URLs", () => {
-    assert.throws(() => loadConfig(env({ SF_AUTH_MODE: "both" })), /SF_AUTH_MODE must be/);
+  test("rejects unknown token types and non-token URLs", () => {
     assert.throws(() => loadConfig(env({ SF_SUBJECT_TOKEN_TYPE: "saml" })), /SF_SUBJECT_TOKEN_TYPE must be/);
     assert.throws(() => loadConfig(env({ SF_TOKEN_URL: "https://example.my.salesforce.com/" })), /must end with \/services\/oauth2\/token/);
     assert.throws(() => loadConfig(env({ SF_TOKEN_TTL_SECONDS: "7200" })), /SF_TOKEN_TTL_SECONDS must be/);
   });
-  test("integration mode is the default and needs no Salesforce settings", () => {
-    const c = loadConfig(env({ SF_AUTH_MODE: "", SF_TOKEN_URL: "", SF_CLIENT_ID: "", SF_CLIENT_SECRET: "" }));
-    assert.equal(c.salesforceAuthMode, "integration");
-    assert.equal(c.salesforce, undefined);
-    assert.equal(c.backend.pathPrefix, "");
+  test("there is no integration mode: SF_AUTH_MODE is not a setting", () => {
+    const c = loadConfig(env({ SF_AUTH_MODE: "integration" }));
+    assert.equal(c.salesforce.clientId, "sf-consumer-key");
+    assert.equal("salesforceAuthMode" in c, false);
   });
 });
 
 describe("token exchange", () => {
-  test("lists the whoami tool in user mode", async () => {
+  test("lists the per-user tools", async () => {
     const client = await connect(await sign("user-list"));
     const { tools } = await client.listTools();
     assert.ok(tools.some((t) => t.name === "salesforce_whoami"));
@@ -224,7 +221,7 @@ describe("token exchange", () => {
     assert.match(instructions, /already has a check_salesforce_access result, use it/);
     assert.match(instructions, /call check_salesforce_access once/);
     const customers = tools.find((t) => t.name === "search_customers");
-    assert.equal("realTime" in customers.inputSchema.properties, false, "realTime is hidden in user mode");
+    assert.equal("realTime" in customers.inputSchema.properties, false, "there is no realTime option");
     for (const t of tools) assert.equal(t.annotations?.readOnlyHint, true);
     await client.close();
   });
@@ -245,7 +242,7 @@ describe("token exchange", () => {
 
     const call = backend.requests.at(-1);
     assert.equal(call.path, "/as-user/customer-search");
-    assert.equal(call.body.isRealTime, true, "user mode always reads Salesforce, never the synced copy");
+    assert.equal(call.body.isRealTime, true, "always reads Salesforce, never the synced copy");
     assert.match(call.sfToken, /^sf-user-a-\d+$/);
     assert.equal(call.auth, "Bearer be-token", "the gateway still gets the server's own token");
     await client.close();

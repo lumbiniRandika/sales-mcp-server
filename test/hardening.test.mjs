@@ -43,6 +43,7 @@ const env = (extra = {}) => ({
   ASGARDEO_BASE_URL: base, MCP_RESOURCE: RESOURCE, MCP_SCOPE: "read_mcp", ASGARDEO_CLIENT_ID: CLIENT_ID,
   RATE_LIMIT_PER_MINUTE: "1000", DAILY_CALL_LIMIT: "100000", ALLOWED_ORIGINS: ALLOWED,
   BACKEND_BASE_URL: beUrl, BACKEND_TOKEN_URL: `${beUrl}/oauth2/token`, BACKEND_CLIENT_ID: "c", BACKEND_CLIENT_SECRET: "s",
+  SF_TOKEN_URL: `${beUrl}/services/oauth2/token`, SF_CLIENT_ID: "sf-c", SF_CLIENT_SECRET: "sf-s",
   ...extra,
 });
 
@@ -72,9 +73,13 @@ before(async () => {
   base = `${await listen(idp)}/t/demo`;
 
   const be = express();
-  be.use(express.json());
+  be.use(express.urlencoded({ extended: false }), express.json());
   be.post("/oauth2/token", (_q, r) => r.json({ access_token: "t", expires_in: 3600 }));
-  be.post("/customer-search", (q, r) => {
+  // Salesforce token exchange.
+  be.post("/services/oauth2/token", (_q, r) => r.json({
+    access_token: "sf-t", id: "https://login.salesforce.com/id/00D000000000001/005000000000001AAA",
+  }));
+  be.post("/as-user/customer-search", (q, r) => {
     backendBodies.push(q.body);
     r.json(customers.slice(0, q.body.limit));
   });
@@ -171,13 +176,13 @@ describe("Tool limits", () => {
     await client.close();
   });
 
-  test("integration mode keeps the realTime option and sends it through", async () => {
+  test("customer search always reads Salesforce, never the synced copy", async () => {
     const client = await connect(appUrl, "rt-user");
     const { tools } = await client.listTools();
-    assert.ok("realTime" in tools.find((t) => t.name === "search_customers").inputSchema.properties);
+    assert.equal("realTime" in tools.find((t) => t.name === "search_customers").inputSchema.properties, false);
     customers = [];
     await client.callTool({ name: "search_customers", arguments: { name: "acme" } });
-    assert.equal(backendBodies.at(-1).isRealTime, false);
+    assert.equal(backendBodies.at(-1).isRealTime, true);
     await client.close();
   });
 });

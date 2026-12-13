@@ -5,7 +5,7 @@
 // herein in any form is strictly forbidden, unless permitted by WSO2 expressly.
 // You may not alter or remove any copyright or other notice from copies of this content.
 
-// Salesforce OAuth 2.0 token exchange (RFC 8693) for SF_AUTH_MODE=user.
+// Salesforce OAuth 2.0 token exchange (RFC 8693): every read runs as the signed-in user.
 //
 // The user's validated Asgardeo access token is sent to Salesforce's token endpoint with the
 // External Client App's credentials. Salesforce's token exchange handler (Apex) validates it and

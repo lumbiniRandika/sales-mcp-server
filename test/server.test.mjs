@@ -7,7 +7,8 @@
 
 // End-to-end tests against the compiled server (run `npm test`, which builds first).
 // A local fake Asgardeo serves the JWKS and signs real RS256 tokens; a local fake Choreo
-// backend issues client-credentials tokens and serves the entity-service endpoints.
+// backend issues client-credentials tokens, exchanges Salesforce tokens and serves the entity
+// service's /as-user endpoints.
 
 import { after, before, describe, test } from "node:test";
 import assert from "node:assert/strict";
@@ -63,6 +64,9 @@ function env(extra = {}) {
     BACKEND_TOKEN_URL: `${beUrl}/oauth2/token`,
     BACKEND_CLIENT_ID: "be-client",
     BACKEND_CLIENT_SECRET: "be-secret",
+    SF_TOKEN_URL: `${beUrl}/services/oauth2/token`,
+    SF_CLIENT_ID: "sf-client",
+    SF_CLIENT_SECRET: "sf-secret",
     ...extra,
   };
 }
@@ -92,14 +96,14 @@ const parse = (result) => JSON.parse(result.content[0].text);
 
 // Records the fake entity service returns, per route. Extra fields check the allow-lists.
 const BACKEND_DATA = {
-  "/customer-search": [{ id: "001000000000001AAA", name: "Acme Logistics", industry: "Transportation", internalNote: "must not leak" }],
-  "/contacts/search": [{ id: "003000000000001AAA", name: "Riley Chen", email: "riley.chen@globex-bank.example", title: "Head of Integration", phone: "must not leak" }],
-  "/opportunities/search": [{ id: "006000000000001AAA", name: "Live Opp", stageName: "Proposal", arr: 1, owner: { name: "O", email: "o@example.com", id: "005X", phone: "x" }, secretField: "must not leak" }],
-  "/opportunities/stage-history/search": [{ opportunityId: "006000000000003AAA", stages: [{}, {}, {}, {}] }],
-  "/opportunity-line-items/search": [{ id: "00k000000000001AAA", name: "APIM Subscription", quantity: 1, totalPrice: 50000, commission: 7,
+  "/as-user/customer-search": [{ id: "001000000000001AAA", name: "Acme Logistics", industry: "Transportation", internalNote: "must not leak" }],
+  "/as-user/contacts/search": [{ id: "003000000000001AAA", name: "Riley Chen", email: "riley.chen@globex-bank.example", title: "Head of Integration", phone: "must not leak" }],
+  "/as-user/opportunities/search": [{ id: "006000000000001AAA", name: "Live Opp", stageName: "Proposal", arr: 1, owner: { name: "O", email: "o@example.com", id: "005X", phone: "x" }, secretField: "must not leak" }],
+  "/as-user/opportunities/stage-history/search": [{ opportunityId: "006000000000003AAA", stages: [{}, {}, {}, {}] }],
+  "/as-user/opportunity-line-items/search": [{ id: "00k000000000001AAA", name: "APIM Subscription", quantity: 1, totalPrice: 50000, commission: 7,
     product: { id: "01t0", name: "API Manager", productCode: "APIM", family: "Subscription", engProductCode: "must not leak" } }],
-  "/opportunity-contacts/search": [{ contactId: "003000000000001AAA", name: "Riley Chen", role: "Decision Maker", isPrimary: true, phone: "must not leak" }],
-  "/opportunities/activities/search": [{ opportunityId: "006000000000001AAA", activities: Array.from({ length: 4 }, (_, i) =>
+  "/as-user/opportunity-contacts/search": [{ contactId: "003000000000001AAA", name: "Riley Chen", role: "Decision Maker", isPrimary: true, phone: "must not leak" }],
+  "/as-user/opportunities/activities/search": [{ opportunityId: "006000000000001AAA", activities: Array.from({ length: 4 }, (_, i) =>
     ({ id: `00T${i}`, type: "TASK", subject: `Call ${i}`, occurredAt: "2026-12-01T00:00:00Z", text: "must not leak" })) }],
 };
 
@@ -122,13 +126,18 @@ before(async () => {
     backendCalls.token += 1;
     res.json({ access_token: `be-token-${backendCalls.token}`, token_type: "Bearer", expires_in: 3600 });
   });
+  // Salesforce token exchange: every user gets a Salesforce token.
+  be.post("/services/oauth2/token", (_req, res) => res.json({
+    access_token: "sf-user-token", id: "https://login.salesforce.com/id/00D000000000001/005000000000001AAA",
+  }));
   be.post(Object.keys(BACKEND_DATA), (req, res) => {
     if (backendCalls.failNextWith401) {
       backendCalls.failNextWith401 = false;
       return res.status(401).json({ message: "expired" });
     }
     if (!/^Bearer be-token-\d+$/.test(req.get("authorization") ?? "")) return res.status(401).json({ message: "no token" });
-    backendCalls.requests.push({ path: req.path, body: req.body, auth: req.get("authorization"), correlationId: req.get("correlationId") });
+    backendCalls.requests.push({ path: req.path, body: req.body, auth: req.get("authorization"), correlationId: req.get("correlationId"),
+      sfToken: req.get("x-salesforce-token") });
     res.json(BACKEND_DATA[req.path]);
   });
   beUrl = await listen(be);
@@ -278,54 +287,33 @@ describe("MCP tools", () => {
   test("lists the read-only tools", async () => {
     const { tools } = await client.listTools();
     assert.deepEqual(tools.map((t) => t.name).sort(),
-      ["get_account_overview", "get_opportunity_overview", "get_opportunity_stage_history", "search_contacts", "search_customers",
-        "search_opportunities"]);
+      ["check_salesforce_access", "get_account_overview", "get_opportunity_overview", "get_opportunity_stage_history",
+        "get_recent_records", "salesforce_whoami", "search_contacts", "search_customers", "search_opportunities",
+        "search_reports", "search_sales"]);
     for (const t of tools) assert.equal(t.annotations?.readOnlyHint, true);
-    assert.doesNotMatch(client.getInstructions(), /check_salesforce_access/, "integration mode has no access check");
+    assert.match(client.getInstructions(), /check_salesforce_access/);
   });
   test("search_customers by name", async () => {
     const out = parse(await client.callTool({ name: "search_customers", arguments: { name: "acme" } }));
     const call = backendCalls.requests.at(-1);
-    assert.equal(call.path, "/customer-search");
+    assert.equal(call.path, "/as-user/customer-search");
     assert.equal(call.body.customerNameLike, "acme");
     assert.equal(out.count, 1);
     assert.equal(out.items[0].name, "Acme Logistics");
     assert.equal(out.items[0].internalNote, undefined);
   });
-  test("ownerEmails: customerOwners on the synced copy, customerOwnersAnyRole when live", async () => {
-    await client.callTool({ name: "search_customers", arguments: { ownerEmails: ["owner@example.com"] } });
-    let body = backendCalls.requests.at(-1).body;
-    assert.deepEqual(body.customerOwners, ["owner@example.com"]);
-    assert.equal(body.customerOwnersAnyRole, undefined);
-    await client.callTool({ name: "search_customers", arguments: { ownerEmails: ["owner@example.com"], realTime: true } });
-    body = backendCalls.requests.at(-1).body;
-    assert.deepEqual(body.customerOwnersAnyRole, ["owner@example.com"], "the Salesforce path ignores customerOwners");
-    assert.equal(body.customerOwners, undefined);
-  });
-  test("get_recent_records and search_sales are user mode only", async () => {
-    const { tools } = await client.listTools();
-    for (const name of ["get_recent_records", "search_sales", "salesforce_whoami", "search_reports"]) {
-      assert.equal(tools.some((t) => t.name === name), false, name);
-    }
-  });
-  test("ownedByMe is not offered in integration mode", async () => {
-    const { tools } = await client.listTools();
-    for (const name of ["search_customers", "search_opportunities"]) {
-      assert.equal("ownedByMe" in tools.find((t) => t.name === name).inputSchema.properties, false, name);
-    }
-  });
   test("get_account_overview: account, contacts and opportunities in one tool call", async () => {
     const before = backendCalls.requests.length;
     const out = parse(await client.callTool({ name: "get_account_overview", arguments: { accountId: "001000000000001AAA", limit: 5 } }));
     const calls = backendCalls.requests.slice(before);
-    assert.deepEqual(calls.map((c) => c.path).sort(), ["/contacts/search", "/customer-search", "/opportunities/search"]);
+    assert.deepEqual(calls.map((c) => c.path).sort(), ["/as-user/contacts/search", "/as-user/customer-search", "/as-user/opportunities/search"]);
     const byPath = Object.fromEntries(calls.map((c) => [c.path, c.body]));
-    assert.deepEqual(byPath["/customer-search"].ids, ["001000000000001AAA"]);
-    assert.equal(byPath["/customer-search"].isRealTime, false);
-    assert.equal(byPath["/contacts/search"].accountId, "001000000000001AAA");
-    assert.equal(byPath["/contacts/search"].limit, 6);
-    assert.deepEqual(byPath["/opportunities/search"].customerIds, ["001000000000001AAA"]);
-    assert.equal(byPath["/opportunities/search"].isClosed, false, "open opportunities by default");
+    assert.deepEqual(byPath["/as-user/customer-search"].ids, ["001000000000001AAA"]);
+    assert.equal(byPath["/as-user/customer-search"].isRealTime, true, "always Salesforce, never the synced copy");
+    assert.equal(byPath["/as-user/contacts/search"].accountId, "001000000000001AAA");
+    assert.equal(byPath["/as-user/contacts/search"].limit, 6);
+    assert.deepEqual(byPath["/as-user/opportunities/search"].customerIds, ["001000000000001AAA"]);
+    assert.equal(byPath["/as-user/opportunities/search"].isClosed, false, "open opportunities by default");
     assert.equal(out.account.name, "Acme Logistics");
     assert.equal(out.account.internalNote, undefined);
     assert.equal(out.opportunities.status, "open");
@@ -337,13 +325,13 @@ describe("MCP tools", () => {
       arguments: { opportunityId: "006000000000001AAA", limit: 5, activityLimit: 2 } }));
     const calls = backendCalls.requests.slice(before);
     assert.deepEqual(calls.map((c) => c.path).sort(),
-      ["/opportunities/activities/search", "/opportunities/search", "/opportunity-contacts/search", "/opportunity-line-items/search"]);
+      ["/as-user/opportunities/activities/search", "/as-user/opportunities/search", "/as-user/opportunity-contacts/search", "/as-user/opportunity-line-items/search"]);
     const byPath = Object.fromEntries(calls.map((c) => [c.path, c.body]));
-    assert.deepEqual(byPath["/opportunities/search"].ids, ["006000000000001AAA"]);
-    assert.equal(byPath["/opportunity-line-items/search"].opportunityId, "006000000000001AAA");
-    assert.equal(byPath["/opportunity-line-items/search"].limit, 6);
-    assert.equal(byPath["/opportunity-contacts/search"].opportunityId, "006000000000001AAA");
-    assert.deepEqual(byPath["/opportunities/activities/search"].opportunityIds, ["006000000000001AAA"]);
+    assert.deepEqual(byPath["/as-user/opportunities/search"].ids, ["006000000000001AAA"]);
+    assert.equal(byPath["/as-user/opportunity-line-items/search"].opportunityId, "006000000000001AAA");
+    assert.equal(byPath["/as-user/opportunity-line-items/search"].limit, 6);
+    assert.equal(byPath["/as-user/opportunity-contacts/search"].opportunityId, "006000000000001AAA");
+    assert.deepEqual(byPath["/as-user/opportunities/activities/search"].opportunityIds, ["006000000000001AAA"]);
 
     assert.equal(out.opportunity.name, "Live Opp");
     assert.equal(out.lineItems.items[0].commission, undefined, "commission is not returned");
@@ -360,7 +348,7 @@ describe("MCP tools", () => {
     const out = parse(await client.callTool({ name: "get_opportunity_overview",
       arguments: { opportunityId: "006000000000001AAA", activityLimit: 0 } }));
     const paths = backendCalls.requests.slice(before).map((c) => c.path);
-    assert.equal(paths.includes("/opportunities/activities/search"), false);
+    assert.equal(paths.includes("/as-user/opportunities/activities/search"), false);
     assert.equal(out.activities, undefined);
   });
   test("get_account_overview rejects an ID that isn't a Salesforce ID", async () => {
@@ -411,7 +399,7 @@ describe("Backend calls through client credentials", () => {
   test("calls the entity service with the server's own token and a trimmed result", async () => {
     const out = parse(await client.callTool({ name: "search_opportunities", arguments: { customerIds: ["001000000000001AAA"], status: "open", limit: 5 } }));
     const call = backendCalls.requests.at(-1);
-    assert.equal(call.path, "/opportunities/search");
+    assert.equal(call.path, "/as-user/opportunities/search");
     // One more than the page size, so "truncated" can tell whether more results exist.
     assert.deepEqual(call.body, { customerIds: ["001000000000001AAA"], isClosed: false, limit: 6, offset: 0 });
     assert.match(call.auth, /^Bearer be-token-\d+$/);
@@ -433,8 +421,11 @@ describe("Backend calls through client credentials", () => {
     assert.notEqual(result.isError, true);
     assert.equal(backendCalls.token, before + 1);
   });
-  test("the user's Asgardeo token is never sent to the backend", () => {
-    for (const r of backendCalls.requests) assert.match(r.auth, /^Bearer be-token-\d+$/);
+  test("the user's Asgardeo token is never sent to the backend; their Salesforce token always is", () => {
+    for (const r of backendCalls.requests) {
+      assert.match(r.auth, /^Bearer be-token-\d+$/);
+      assert.equal(r.sfToken, "sf-user-token");
+    }
   });
   test("each backend call is logged with path, status, timing and record count, without bodies", async () => {
     const lines = await captureBackendLogs(() =>
@@ -442,7 +433,7 @@ describe("Backend calls through client credentials", () => {
     );
     const call = lines.find((l) => l.event === "backend.request");
     assert.equal(call?.method, "POST");
-    assert.equal(call?.path, "/opportunities/search");
+    assert.equal(call?.path, "/as-user/opportunities/search");
     assert.equal(call?.status, 200);
     assert.equal(call?.outcome, "ok");
     assert.equal(call?.records, 1);
@@ -476,15 +467,27 @@ describe("Backend network failures", () => {
     });
     let thrown;
     const lines = await captureBackendLogs(async () => {
-      thrown = await backend.searchCustomers({ name: "x", limit: 1, offset: 0 }, { correlationId: "corr-net-0001" }).catch((e) => e);
+      thrown = await backend.searchCustomers({ name: "x", limit: 1, offset: 0 }, { correlationId: "corr-net-0001", salesforceToken: "sf-t" }).catch((e) => e);
     });
     assert.equal(thrown?.message, "Could not reach the sales backend");
     const failed = lines.find((l) => l.event === "backend.request_failed");
     assert.equal(failed?.causeCode, "ENOTFOUND");
     assert.equal(failed?.causeHost, "sales.example");
-    assert.equal(failed?.url, "http://127.0.0.1:1/sales/customer-search");
+    assert.equal(failed?.url, "http://127.0.0.1:1/sales/as-user/customer-search");
     assert.equal(failed?.correlationId, "corr-net-0001");
     assert.ok(!JSON.stringify(lines).includes("be-secret"));
+    assert.ok(!JSON.stringify(lines).includes("sf-t\""), "the Salesforce token is not logged");
+  });
+  test("a call without the user's Salesforce token is never sent", async () => {
+    const config = loadConfig(env());
+    let sent = false;
+    const backend = new LiveBackend(config.backend, async () => {
+      sent = true;
+      throw new Error("must not be called");
+    });
+    const thrown = await backend.searchCustomers({ limit: 1, offset: 0 }, { correlationId: "corr-0002" }).catch((e) => e);
+    assert.equal(thrown?.message, "Could not verify your Salesforce access");
+    assert.equal(sent, false);
   });
 });
 

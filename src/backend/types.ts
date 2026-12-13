@@ -15,8 +15,6 @@ export interface CustomersFilter {
   salesRegions?: string[];
   industries?: string[];
   billingCountries?: string[];
-  /** Account owner emails. Applied by the entity service on the synced-database path only. */
-  customerOwners?: string[];
   /** Emails matching the account owner, renewal manager or field sales owner (Salesforce path only). */
   customerOwnersAnyRole?: string[];
   /** Salesforce User IDs of the account owner (Salesforce path only). */
@@ -85,7 +83,7 @@ export interface ActivityFilter {
   opportunityIds: string[];
 }
 
-/** Reports the user can see, by name (user mode only). */
+/** Reports the user can see, by name. */
 export interface ReportSearchFilter {
   nameContains?: string;
   limit: number;
@@ -99,9 +97,9 @@ export type SalesRecord = Record<string, unknown>;
 export interface BackendRequest {
   /** Sent as the correlationId header; the same value as the request ID in the logs. */
   correlationId: string;
-  /** The user's Salesforce access token from token exchange (user mode only). Never logged. */
-  salesforceToken?: string;
-  /** The Salesforce User ID behind salesforceToken, from the token exchange (user mode only). */
+  /** The user's Salesforce access token from token exchange. Never logged. */
+  salesforceToken: string;
+  /** The Salesforce User ID behind salesforceToken, from the token exchange. */
   salesforceUserId?: string;
 }
 
@@ -114,15 +112,15 @@ export interface SalesBackend {
   searchOpportunityContacts(filter: OpportunityContactFilter, req: BackendRequest): Promise<SalesRecord[]>;
   /** One record { opportunityId, activities } per opportunity. */
   searchActivities(filter: ActivityFilter, req: BackendRequest): Promise<SalesRecord[]>;
-  /** User mode only: who the Salesforce token belongs to (diagnostic tool for testing token exchange). */
+  /** who the Salesforce token belongs to (diagnostic tool for testing token exchange). */
   salesforceIdentity(req: BackendRequest): Promise<SalesRecord[]>;
-  /** User mode only: the user's recently viewed records of one type. */
+  /** the user's recently viewed records of one type. */
   recentRecords(filter: RecentRecordsFilter, req: BackendRequest): Promise<SalesRecord[]>;
-  /** User mode only: one record { routes: [{ route, ok, missing }], describeCalls }. */
+  /** one record { routes: [{ route, ok, missing }], describeCalls }. */
   accessCheck(req: BackendRequest): Promise<SalesRecord[]>;
-  /** User mode only: one record { accounts, contacts, opportunities } with the matches. */
+  /** one record { accounts, contacts, opportunities } with the matches. */
   searchSales(filter: SalesSearchFilter, req: BackendRequest): Promise<SalesRecord[]>;
-  /** User mode only: report summaries { id, name, folderName, description, format, lastRunDate }. */
+  /** report summaries { id, name, folderName, description, format, lastRunDate }. */
   searchReports(filter: ReportSearchFilter, req: BackendRequest): Promise<SalesRecord[]>;
 }
 

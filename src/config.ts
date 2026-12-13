@@ -39,15 +39,13 @@ export interface BackendConfig {
   clientSecret: string;
   scopes: string;
   timeoutMs: number;
-  /**
-   * Prefix for entity-service routes: "" for the integration-user routes, "/as-user" in user mode.
-   * In user mode every request must carry the user's Salesforce token (X-Salesforce-Token).
-   */
-  pathPrefix: string;
-  requireSalesforceToken: boolean;
 }
 
-/** Salesforce OAuth 2.0 token exchange (SF_AUTH_MODE=user). */
+/**
+ * Salesforce OAuth 2.0 token exchange. Every read runs as the signed-in user: the server exchanges
+ * their Asgardeo token for their Salesforce token and calls the entity service's /as-user routes with
+ * it. There is no integration-user mode.
+ */
 export interface SalesforceConfig {
   /** https://<my-domain>.my.salesforce.com/services/oauth2/token (sandbox: <my-domain>--<sandbox>.sandbox.my.salesforce.com). */
   tokenUrl: string;
@@ -62,20 +60,11 @@ export interface SalesforceConfig {
   timeoutMs: number;
 }
 
-export type SalesforceAuthMode = "integration" | "user";
-
 export interface Config {
   port: number;
   auth: AuthConfig;
   backend: BackendConfig;
-  /**
-   * integration: the entity service reads Salesforce as its integration user (current behaviour).
-   * user: the server exchanges each user's Asgardeo token for that user's Salesforce token, and the
-   * entity service reads Salesforce as that user (/as-user routes). There is no fallback between them.
-   */
-  salesforceAuthMode: SalesforceAuthMode;
-  /** Set only in user mode. */
-  salesforce: SalesforceConfig | undefined;
+  salesforce: SalesforceConfig;
   /** Upper bound for the number of records a tool returns. */
   maxResults: number;
   /** Tool calls allowed per user per minute (0 = unlimited). */
@@ -175,16 +164,8 @@ const SUBJECT_TOKEN_TYPES: Record<string, string> = {
   access_token: "urn:ietf:params:oauth:token-type:access_token",
 };
 
-function loadSalesforceAuthMode(env: Env): SalesforceAuthMode {
-  const mode = str(env, "SF_AUTH_MODE") ?? "integration";
-  if (mode !== "integration" && mode !== "user") {
-    throw new ConfigError(`SF_AUTH_MODE must be "integration" or "user", got "${mode}"`);
-  }
-  return mode;
-}
-
 function loadSalesforce(env: Env): SalesforceConfig {
-  const context = "when SF_AUTH_MODE=user (Salesforce token exchange)";
+  const context = "(Salesforce token exchange)";
   const tokenUrl = required(env, "SF_TOKEN_URL", context);
   const url = httpsUrl("SF_TOKEN_URL", tokenUrl, isLocalhost(tokenUrl));
   if (!url.pathname.endsWith("/services/oauth2/token")) {
@@ -205,7 +186,7 @@ function loadSalesforce(env: Env): SalesforceConfig {
   };
 }
 
-function loadBackend(env: Env, mode: SalesforceAuthMode): BackendConfig {
+function loadBackend(env: Env): BackendConfig {
   const timeoutMs = int(env, "BACKEND_TIMEOUT_MS", 15000, 1000, 120000);
   const context = "(sales entity service)";
   const baseUrl = required(env, "BACKEND_BASE_URL", context).replace(/\/+$/, "");
@@ -219,8 +200,6 @@ function loadBackend(env: Env, mode: SalesforceAuthMode): BackendConfig {
     clientSecret: required(env, "BACKEND_CLIENT_SECRET", context),
     scopes: str(env, "BACKEND_SCOPES") ?? "",
     timeoutMs,
-    pathPrefix: mode === "user" ? "/as-user" : "",
-    requireSalesforceToken: mode === "user",
   };
 }
 
@@ -249,14 +228,11 @@ function isLocalhost(value: string): boolean {
 }
 
 export function loadConfig(env: Env = process.env): Config {
-  const salesforceAuthMode = loadSalesforceAuthMode(env);
-  const auth = loadAuth(env);
   return {
     port: int(env, "PORT", 8080, 1, 65535),
-    auth,
-    backend: loadBackend(env, salesforceAuthMode),
-    salesforceAuthMode,
-    salesforce: salesforceAuthMode === "user" ? loadSalesforce(env) : undefined,
+    auth: loadAuth(env),
+    backend: loadBackend(env),
+    salesforce: loadSalesforce(env),
     maxResults: int(env, "MAX_RESULTS", 100, 1, 200),
     rateLimitPerMinute: int(env, "RATE_LIMIT_PER_MINUTE", 20, 0, 10000),
     dailyCallLimit: int(env, "DAILY_CALL_LIMIT", 100, 0, 100000),

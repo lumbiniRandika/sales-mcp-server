@@ -7,8 +7,9 @@
 
 // Client for the sales entity service exposed through Choreo. Authenticates as the MCP
 // server's own application (OAuth 2.0 client credentials); the user's Asgardeo token is never sent.
-// In user mode (SF_AUTH_MODE=user) it calls the /as-user routes and adds the user's Salesforce
-// token, obtained by token exchange, as X-Salesforce-Token, so Salesforce applies that user's access.
+// It calls only the /as-user routes and adds the user's Salesforce token, obtained by token exchange,
+// as X-Salesforce-Token, so Salesforce applies that user's access. The integration-user routes are
+// never called.
 
 import type { BackendConfig } from "../config.js";
 import { log } from "../log.js";
@@ -53,7 +54,8 @@ export function describeFetchError(error: unknown): Record<string, unknown> {
   };
 }
 
-const userModeOnly = () => new BackendError("Only available when the server reads Salesforce as the signed-in user");
+/** Every route is the per-user variant. */
+const ROUTE_PREFIX = "/as-user";
 
 interface CachedToken {
   value: string;
@@ -95,29 +97,24 @@ export class LiveBackend implements SalesBackend {
   }
 
   salesforceIdentity(req: BackendRequest) {
-    if (!this.config.requireSalesforceToken) return Promise.reject(userModeOnly());
     // The entity service answers with one identity object, not a list.
     return this.post("/whoami", {}, req, { single: true });
   }
 
   accessCheck(req: BackendRequest) {
-    if (!this.config.requireSalesforceToken) return Promise.reject(userModeOnly());
     return this.post("/access-check", {}, req, { single: true });
   }
 
   recentRecords(filter: RecentRecordsFilter, req: BackendRequest) {
-    if (!this.config.requireSalesforceToken) return Promise.reject(userModeOnly());
     return this.post("/recent", filter, req);
   }
 
   searchSales(filter: SalesSearchFilter, req: BackendRequest) {
-    if (!this.config.requireSalesforceToken) return Promise.reject(userModeOnly());
     // One object grouping the matches by entity.
     return this.post("/search", filter, req, { single: true });
   }
 
   searchReports(filter: ReportSearchFilter, req: BackendRequest) {
-    if (!this.config.requireSalesforceToken) return Promise.reject(userModeOnly());
     return this.post("/reports/search", filter, req);
   }
 
@@ -174,12 +171,12 @@ export class LiveBackend implements SalesBackend {
     route: string, payload: unknown, req: BackendRequest, opts: { single?: boolean } = {}, retried = false,
   ): Promise<SalesRecord[]> {
     const { correlationId, salesforceToken } = req;
-    // Fail closed: in user mode a request without the user's Salesforce token is never sent.
-    if (this.config.requireSalesforceToken && !salesforceToken) {
+    // Fail closed: a request without the user's Salesforce token is never sent.
+    if (!salesforceToken) {
       log.error("backend.request", { path: route, correlationId, outcome: "missing_salesforce_token" });
       throw new BackendError("Could not verify your Salesforce access");
     }
-    const path = `${this.config.pathPrefix}${route}`;
+    const path = `${ROUTE_PREFIX}${route}`;
     const token = await this.accessToken(retried);
     const started = Date.now();
     let response: Response;
@@ -191,7 +188,7 @@ export class LiveBackend implements SalesBackend {
           Accept: "application/json",
           Authorization: `Bearer ${token}`,
           correlationId,
-          ...(this.config.requireSalesforceToken && salesforceToken ? { "X-Salesforce-Token": salesforceToken } : {}),
+          "X-Salesforce-Token": salesforceToken,
         },
         body: JSON.stringify(payload),
         signal: AbortSignal.timeout(this.config.timeoutMs),
@@ -213,7 +210,7 @@ export class LiveBackend implements SalesBackend {
       // The entity service marks a rejected user token with a code; anything else is the gateway
       // rejecting the server's own token.
       const body = (await response.json().catch(() => undefined)) as { code?: unknown } | undefined;
-      if (this.config.requireSalesforceToken && body?.code === SALESFORCE_TOKEN_REJECTED) {
+      if (body?.code === SALESFORCE_TOKEN_REJECTED) {
         log.warn("backend.request", { method: "POST", path, correlationId, status: 401, ms: Date.now() - started, retried, outcome: "salesforce_token_rejected" });
         throw new SalesforceTokenRejectedError();
       }
@@ -227,7 +224,7 @@ export class LiveBackend implements SalesBackend {
     }
 
     const ms = Date.now() - started;
-    if (response.status === 403 && this.config.requireSalesforceToken) {
+    if (response.status === 403) {
       const body = (await response.json().catch(() => undefined)) as { code?: unknown; missing?: unknown } | undefined;
       if (body?.code === SALESFORCE_FIELD_ACCESS) {
         // Salesforce metadata (an API name), but shown to the model: keep only API-name characters.

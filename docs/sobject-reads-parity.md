@@ -15,7 +15,7 @@ position that the model can only call fixed operations, so a prompt injection ca
 "query any field of any object the user can see".
 
 We match `sobject-reads` on **capability** (the questions a user can ask), not on mechanism. Like
-`sobject-reads`, user mode (`SF_AUTH_MODE=user`) runs every read as the signed-in user, so
+`sobject-reads`, every read runs as the signed-in user, so
 Salesforce applies their sharing rules, object permissions and field-level security.
 
 ## `sobject-reads` tools and our equivalents
@@ -26,21 +26,21 @@ The Salesforce page names only `soqlQuery`; the other tools are described here b
 |---|---|---|---|
 | Schema describe | No argument: index of queryable objects. With an object name: its fields, types, picklists and relationships | None; each tool's description carries its fields | **Not planned** (curated tools) |
 | `soqlQuery` | Runs any SOQL query | `search_customers`, `search_contacts`, `search_opportunities`, `get_opportunity_stage_history` | **Covered** with fixed queries. Add filters as real questions need them |
-| SOSL search | Text search across several objects at once | `search_sales` (user mode only) | **Done** |
+| SOSL search | Text search across several objects at once | `search_sales` | **Done** |
 | Current user | ID, name, email, role, profile, manager, local time, time zone | `salesforce_whoami` | **Done** |
-| Recently viewed | The user's recently viewed or changed records of one object type | `get_recent_records` (user mode only) | **Done** |
+| Recently viewed | The user's recently viewed or changed records of one object type | `get_recent_records` | **Done** |
 | Related records | Child records of a parent record through a relationship | `get_account_overview` (account → contacts, opportunities), `get_opportunity_overview` (opportunity → line items, contact roles, activity) | **Done** for accounts and opportunities |
 | *(no equivalent)* | "My records" | `ownedByMe` on `search_opportunities` and `search_customers` | **Done** |
-| `soqlQuery` on `Report` | List the reports the user can see | `search_reports` (user mode only) | **Done**: lists reports; running them isn't a `sobject-reads` capability, so it isn't offered |
+| `soqlQuery` on `Report` | List the reports the user can see | `search_reports` | **Done**: lists reports; running them isn't a `sobject-reads` capability, so it isn't offered |
 
 ## Tools and entity-service routes
 
-All routes are `POST` on the sales entity service. In user mode the MCP server calls the
+All routes are `POST` on the sales entity service. The MCP server calls only the
 `/as-user` variant and sends the user's Salesforce token in `X-Salesforce-Token`.
 
 ### Existing or done
 
-| MCP tool | Entity route (user mode) | Integration route | Salesforce API calls per tool call |
+| MCP tool | Entity route | Integration route (not used by the MCP server) | Salesforce API calls per tool call |
 |---|---|---|---|
 | `search_customers` (with `ownedByMe`) | `/as-user/customer-search` | `/customer-search` | 1 (0 on the synced-database path) |
 | `search_contacts` | `/as-user/contacts/search` | `/contacts/search` | 1 |
@@ -48,10 +48,10 @@ All routes are `POST` on the sales entity service. In user mode the MCP server c
 | `get_opportunity_stage_history` | `/as-user/opportunities/stage-history/search` | `/opportunities/stage-history/search` | 1, rarely more for long histories |
 | `get_account_overview` | The three search routes above, in parallel | Same, integration routes | 3 (counts once against the MCP limits) |
 | `get_opportunity_overview` | `/as-user/opportunities/search`, `/as-user/opportunity-line-items/search`, `/as-user/opportunity-contacts/search`, `/as-user/opportunities/activities/search`, in parallel | Same, integration routes | 7: 1 + 1 + 1 + 4 for activity (opportunity scope, Task, Event, EmailMessage); 3 with `activityLimit: 0`. Counts once against the MCP limits |
-| `salesforce_whoami` (user mode only) | `/as-user/whoami` | — | 2 (userinfo plus one `User` query) |
-| `get_recent_records` (user mode only) | `/as-user/recent` | — | 1 (`RecentlyViewed` SOQL) |
-| `search_sales` (user mode only) | `/as-user/search` | — | 1 (SOSL) |
-| `search_reports` (user mode only) | `/as-user/reports/search` | — | 1 (SOQL on `Report`) |
+| `salesforce_whoami` | `/as-user/whoami` | — | 2 (userinfo plus one `User` query) |
+| `get_recent_records` | `/as-user/recent` | — | 1 (`RecentlyViewed` SOQL) |
+| `search_sales` | `/as-user/search` | — | 1 (SOSL) |
+| `search_reports` | `/as-user/reports/search` | — | 1 (SOQL on `Report`) |
 
 Contract changes behind the "done" rows (additive):
 
@@ -79,7 +79,7 @@ Token exchange adds one call per user per `SF_TOKEN_TTL_SECONDS` (default 600), 
   `FIND {<escaped term>} IN NAME FIELDS RETURNING Account(...), Contact(...), Opportunity(...)` with
   fixed, standard-only field lists and a `LIMIT` per object. SOSL reserved characters are escaped and
   control characters dropped; the model never writes SOSL. The term is not logged by either service.
-- Both are user mode only, and both ask for one more record than shown so `truncated` is accurate.
+- Both ask for one more record than shown so `truncated` is accurate.
 - The MCP server's maximums (20 and 15) sit below the entity service's caps (25 and 20) for that
   reason.
 

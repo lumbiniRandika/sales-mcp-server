@@ -19,9 +19,9 @@ Claude ──(Asgardeo token)──▶ Sales MCP server ──(token exchange)�
                                    └─ POST /as-user/* ──(gateway token + X-Salesforce-Token)──▶ entity service ──(user's token)──▶ Salesforce
 ```
 
-In user mode (`SF_AUTH_MODE=user`) every read runs as the signed-in user, so Salesforce applies
-their sharing rules, object permissions and field-level security. Integration mode (the default)
-works as before, with the integration user.
+Every read runs as the signed-in user, so Salesforce applies their sharing rules, object
+permissions and field-level security. The MCP server has no integration-user mode: it calls only the
+`/as-user` routes. (The entity service's integration routes still exist for its other callers.)
 
 ---
 
@@ -151,10 +151,11 @@ The existing test files are unchanged and all pass (`go test -count=1 ./...`).
 
 ## Sales MCP server (all uncommitted)
 
-### Per-user mode
+### Per-user reads only
 
-- `src/config.ts`: `SF_AUTH_MODE` (`integration` default, or `user`). In user mode the backend path
-  prefix is `/as-user` and every request must carry the user's Salesforce token.
+- `src/config.ts`: the Salesforce token-exchange settings are required. There is no `SF_AUTH_MODE`
+  (an integration-user mode existed during development and was removed) and no `BACKEND_MODE`
+  (the old mock backend).
 - `src/salesforceSession.ts` (new): RFC 8693 token exchange of the caller's Asgardeo token for their
   Salesforce token, through the Salesforce External Client App and Apex handler.
   - cached per user for `SF_TOKEN_TTL_SECONDS` (default 600, max 1800); the cache key is a hash of
@@ -163,8 +164,8 @@ The existing test files are unchanged and all pass (`go test -count=1 ./...`).
   - the Salesforce user ID is read from the response's `id` URL (validated `005…`);
   - errors are logged, and the user sees a generic message.
 - `src/backend/live.ts`:
-  - sends `X-Salesforce-Token` in user mode only, and fails closed if it's missing (never the
-    integration user);
+  - calls only `/as-user/*` and always sends `X-Salesforce-Token`; fails closed if it's missing
+    (never the integration user);
   - `401 SALESFORCE_TOKEN_REJECTED` → `SalesforceTokenRejectedError` → exchange once more and retry;
   - `403 SALESFORCE_FIELD_ACCESS` → `SalesforceFieldAccessError` naming the field (only API-name
     characters kept);
@@ -173,19 +174,19 @@ The existing test files are unchanged and all pass (`go test -count=1 ./...`).
 
 ### Tools (`src/tools.ts`)
 
-| Tool | Mode | New or changed |
-|---|---|---|
-| `search_customers` | both | Changed: `ownedByMe` (user mode); `ownerEmails` sent as `customerOwnersAnyRole` on the Salesforce path; `realTime` hidden in user mode (always real-time) |
-| `search_contacts` | both | Unchanged |
-| `search_opportunities` | both | Changed: `ownedByMe` (user mode) |
-| `get_opportunity_stage_history` | both | Unchanged |
-| `get_account_overview` | both | New: account, contacts and opportunities in one call (3 backend requests) |
-| `get_opportunity_overview` | both | New: opportunity, line items (no commission), contact roles and latest activity (subjects only) in one call (4 backend requests) |
-| `get_recent_records` | user | New |
-| `search_sales` | user | New |
-| `salesforce_whoami` | user | New: diagnostic for the token exchange |
-| `check_salesforce_access` | user | New: tied to the access-check decision |
-| `search_reports` | user | New: reports the user can see, by name (`POST /as-user/reports/search`) |
+| Tool | New or changed |
+|---|---|
+| `search_customers` | Changed: `ownedByMe`; always reads Salesforce (`isRealTime: true`), so the `realTime` option is gone; `ownerEmails` sent as `customerOwnersAnyRole` |
+| `search_contacts` | Unchanged apart from running as the user |
+| `search_opportunities` | Changed: `ownedByMe` |
+| `get_opportunity_stage_history` | Unchanged apart from running as the user |
+| `get_account_overview` | New: account, contacts and opportunities in one call (3 backend requests) |
+| `get_opportunity_overview` | New: opportunity, line items (no commission), contact roles and latest activity (subjects only) in one call (4 backend requests) |
+| `get_recent_records` | New |
+| `search_sales` | New |
+| `salesforce_whoami` | New: diagnostic for the token exchange |
+| `check_salesforce_access` | New: tied to the access-check decision |
+| `search_reports` | New: reports the user can see, by name (`POST /as-user/reports/search`) |
 
 Shared changes:
 
@@ -198,9 +199,9 @@ Shared changes:
 
 ### Server instructions (`src/server.ts`)
 
-`instructionsFor(userMode)`: in user mode, Claude is told to use an existing `check_salesforce_access`
-result if the conversation has one, otherwise to call it once, and not to call tools it lists as
-blocked. Integration mode keeps the old instructions. Tied to the pending access-check decision.
+`INSTRUCTIONS`: Claude is told to use an existing `check_salesforce_access` result if the
+conversation has one, otherwise to call it once, and not to call tools it lists as blocked. Tied to
+the access-check decision.
 
 ### Hardening
 
@@ -228,8 +229,7 @@ blocked. Integration mode keeps the old instructions. Tied to the pending access
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `SF_AUTH_MODE` | `integration` | `user` turns on per-user reads |
-| `SF_TOKEN_URL`, `SF_CLIENT_ID`, `SF_CLIENT_SECRET` | none (required in user mode) | Salesforce token exchange endpoint and External Client App credentials |
+| `SF_TOKEN_URL`, `SF_CLIENT_ID`, `SF_CLIENT_SECRET` | none (required) | Salesforce token exchange endpoint and External Client App credentials |
 | `SF_SUBJECT_TOKEN_TYPE` | `jwt` | Type of the Asgardeo token sent (`jwt` or `access_token`) |
 | `SF_SCOPE` | `api` | Scope requested in the exchange |
 | `SF_TOKEN_TTL_SECONDS` | 600 | How long an exchanged token is reused (60-1800) |
@@ -240,7 +240,7 @@ blocked. Integration mode keeps the old instructions. Tied to the pending access
 ### Tests and docs
 
 - `test/user-mode.test.mjs` and `test/hardening.test.mjs` (new), `test/server.test.mjs` (updated):
-  88 tests pass.
+  86 tests pass.
 - `README.md`, `.env.example`, and `docs/` (this file, the `sobject-reads` comparison, the
   `api-context` analysis).
 

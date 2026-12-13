@@ -30,8 +30,8 @@ export interface ToolContext {
   rateLimiter: RateLimiter;
   dailyLimiter: DailyLimiter;
   maxResults: number;
-  /** Set in user mode (SF_AUTH_MODE=user): exchanges the caller's token for their Salesforce token. */
-  salesforce?: SalesforceSessions;
+  /** Exchanges the caller's Asgardeo token for their Salesforce token. */
+  salesforce: SalesforceSessions;
 }
 
 // Salesforce record IDs: 15 or 18 alphanumeric characters.
@@ -158,7 +158,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
   }
 
   /**
-   * Wraps a handler with the per-minute and daily limits, the Salesforce token (user mode), error
+   * Wraps a handler with the per-minute and daily limits, the user's Salesforce token, error
    * mapping and the audit record. One tool call counts once against the limits, however many
    * backend requests the handler makes.
    */
@@ -174,7 +174,6 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
       const correlationId = currentRequestId() ?? randomUUID();
       const audit = {
         tool, correlationId, user: user?.userRef, tokenId: user?.tokenId, client: user?.clientId,
-        salesforceAuth: ctx.salesforce ? "user" : "integration",
         args: redactArgs(args),
       };
       if (!ctx.rateLimiter.allow(userKey)) {
@@ -202,7 +201,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
   }
 
   /**
-   * Calls the backend. In user mode it first gets the user's Salesforce token; if Salesforce rejects
+   * Calls the backend as the user: it first gets the user's Salesforce token; if Salesforce rejects
    * a cached token, it drops it and exchanges once more. There is no fallback to the integration user.
    */
   async function callBackend<A, T>(
@@ -213,7 +212,6 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
     call: (args: A, req: BackendRequest) => Promise<T>,
   ): Promise<T> {
     const sessions = ctx.salesforce;
-    if (!sessions) return call(args, { correlationId });
     if (!user || !asgardeoToken) throw new BackendError("Could not verify your Salesforce access");
     const asUser = async (): Promise<BackendRequest> => {
       const session = await sessions.sessionFor(user, asgardeoToken);
@@ -228,7 +226,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
     }
   }
 
-  /** The caller's Salesforce User ID, for "my records" filters (user mode only). */
+  /** The caller's Salesforce User ID, for "my records" filters. */
   function myUserId(req: BackendRequest): string {
     if (!req.salesforceUserId) throw new BackendError("Could not tell which Salesforce user you are");
     return req.salesforceUserId;
@@ -236,9 +234,8 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
 
   const defaultLimit = Math.min(20, ctx.maxResults);
   const pageOf = (a: { limit?: number }) => a.limit ?? defaultLimit;
-  // In user mode every read must go to Salesforce as the user: the synced-database path of
-  // customer search applies no per-user sharing, so it is never used and the option is hidden.
-  const userMode = !!ctx.salesforce;
+  // Every read goes to Salesforce as the user: the entity service's synced-database path for customer
+  // search applies no per-user sharing, so it is never used.
 
   server.registerTool("search_customers", {
     title: "Search customers",
@@ -251,38 +248,31 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
       salesRegions: z.array(shortText).max(20).optional().describe("Sales regions, e.g. [\"EMEA\"]"),
       industries: z.array(shortText).max(20).optional(),
       billingCountries: z.array(shortText).max(50).optional(),
-      ownerEmails: z.array(z.email()).max(20).optional().describe(userMode
-        ? "Email addresses of the account owner, renewal manager or field sales owner"
-        : "Account owner email addresses (with realTime, also matches the renewal manager and field sales owner)"),
-      ...(userMode ? {
-        ownedByMe: z.boolean().optional().describe("Only accounts I own in Salesforce"),
-      } : {
-        realTime: z.boolean().optional().describe("Read live from Salesforce instead of the synced copy (slower)"),
-      }),
+      ownerEmails: z.array(z.email()).max(20).optional()
+        .describe("Email addresses of the account owner, renewal manager or field sales owner"),
+      ownedByMe: z.boolean().optional().describe("Only accounts I own in Salesforce"),
       limit,
       offset,
     },
     annotations: { title: "Search customers", ...READ_ONLY },
   }, run("search_customers", FIELDS.customer, (a: {
     name?: string; ids?: string[]; salesRegions?: string[]; industries?: string[]; billingCountries?: string[];
-    ownerEmails?: string[]; ownedByMe?: boolean; realTime?: boolean; limit?: number; offset?: number;
-  }, req) => {
-    const isRealTime = userMode ? true : a.realTime ?? false;
-    return ctx.backend.searchCustomers({
+    ownerEmails?: string[]; ownedByMe?: boolean; limit?: number; offset?: number;
+  }, req) =>
+    ctx.backend.searchCustomers({
       ...(a.name ? { customerNameLike: a.name } : {}),
       ...(a.ids ? { ids: a.ids } : {}),
       ...(a.salesRegions ? { salesRegions: a.salesRegions } : {}),
       ...(a.industries ? { industries: a.industries } : {}),
       ...(a.billingCountries ? { billingCountries: a.billingCountries } : {}),
-      // The entity service applies customerOwners only on the synced-database path; on the
-      // Salesforce path the owner-email filter is customerOwnersAnyRole.
-      ...(a.ownerEmails ? (isRealTime ? { customerOwnersAnyRole: a.ownerEmails } : { customerOwners: a.ownerEmails }) : {}),
+      // On the Salesforce path the owner-email filter is customerOwnersAnyRole (customerOwners
+      // applies only to the synced database, which is never used).
+      ...(a.ownerEmails ? { customerOwnersAnyRole: a.ownerEmails } : {}),
       ...(a.ownedByMe ? { ownerIds: [myUserId(req)] } : {}),
-      isRealTime,
+      isRealTime: true,
       limit: pageOf(a) + 1,
       offset: a.offset ?? 0,
-    }, req);
-  }, pageOf));
+    }, req), pageOf));
 
   server.registerTool("search_contacts", {
     title: "Search contacts",
@@ -313,8 +303,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
   server.registerTool("search_opportunities", {
     title: "Search opportunities",
     description:
-      "Find opportunities for one or more accounts, by name or ID" + (userMode ? ", or the ones I own" : "") +
-      ". Returns stage, close date, ARR, type, business unit, confidence and owner. " +
+      "Find opportunities for one or more accounts, by name or ID, or the ones I own. Returns stage, close date, ARR, type, business unit, confidence and owner. " +
       "Get account IDs from search_customers first.",
     inputSchema: {
       customerIds: z.array(sfId).min(1).max(50).optional().describe("Account IDs"),
@@ -322,7 +311,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
       nameContains: searchText.optional().describe("Part of the opportunity name (at least 2 characters)"),
       status: z.enum(["open", "closed", "any"]).optional().describe("Default: any"),
       newestFirst: z.boolean().optional().describe("Sort by created date, newest first"),
-      ...(userMode ? { ownedByMe: z.boolean().optional().describe("Only opportunities I own in Salesforce") } : {}),
+      ownedByMe: z.boolean().optional().describe("Only opportunities I own in Salesforce"),
       limit,
       offset,
     },
@@ -332,7 +321,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
     newestFirst?: boolean; ownedByMe?: boolean; limit?: number; offset?: number;
   }, req) => {
     if (!a.customerIds && !a.ids && !a.nameContains && !a.ownedByMe) {
-      throw new BackendError(`Give at least one of customerIds, ids or nameContains${userMode ? ", or ownedByMe" : ""}`);
+      throw new BackendError("Give at least one of customerIds, ids or nameContains, or ownedByMe");
     }
     return ctx.backend.searchOpportunities({
       ...(a.ownedByMe ? { ownerIds: [myUserId(req)] } : {}),
@@ -366,10 +355,10 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
   }, req) => {
     const n = a.limit ?? OVERVIEW_DEFAULT;
     const status = a.opportunityStatus ?? "open";
-    // Three reads in parallel; each one runs as the user in user mode, so a record the user can't
+    // Three reads in parallel; each one runs as the user, so a record the user can't
     // see is simply absent.
     const [accounts, contacts, opportunities] = await Promise.all([
-      ctx.backend.searchCustomers({ ids: [a.accountId], isRealTime: userMode, limit: 1, offset: 0 }, req),
+      ctx.backend.searchCustomers({ ids: [a.accountId], isRealTime: true, limit: 1, offset: 0 }, req),
       ctx.backend.searchContacts({ accountId: a.accountId, limit: n + 1, offset: 0 }, req),
       ctx.backend.searchOpportunities({
         customerIds: [a.accountId],
@@ -411,7 +400,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
   }, guarded("get_opportunity_overview", async (a: { opportunityId: string; limit?: number; activityLimit?: number }, req) => {
     const n = a.limit ?? OPP_DEFAULT;
     const activityLimit = a.activityLimit ?? ACTIVITY_DEFAULT;
-    // Parallel reads; in user mode each runs as the user, so what they can't see is absent.
+    // Parallel reads; each runs as the user, so what they can't see is absent.
     const [opportunities, lineItems, contacts, activityGroups] = await Promise.all([
       ctx.backend.searchOpportunities({ ids: [a.opportunityId], limit: 1, offset: 0 }, req),
       ctx.backend.searchLineItems({ opportunityId: a.opportunityId, limit: n + 1, offset: 0 }, req),
@@ -447,137 +436,131 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
   }, run("get_opportunity_stage_history", FIELDS.stageHistory, (a: { opportunityIds: string[] }, req) =>
     ctx.backend.searchStageHistory({ opportunityIds: a.opportunityIds }, req)));
 
-  // Per-user discovery tools. User mode only: they only make sense as the signed-in user.
-  if (userMode) {
-    // One more than shown is requested so "truncated" is accurate; the entity service allows 25.
-    const RECENT_MAX = Math.min(20, ctx.maxResults);
-    const RECENT_DEFAULT = Math.min(10, RECENT_MAX);
-    server.registerTool("get_recent_records", {
-      title: "Get my recent records",
-      description:
-        "Accounts, contacts or opportunities I recently viewed or changed in Salesforce, newest first. " +
-        "Use it when I say \"my recent accounts\" or \"that opportunity I was looking at\" without a name or ID. " +
-        "Returns IDs and names; use the search tools with the IDs for details.",
-      inputSchema: {
-        object: z.enum(["Account", "Contact", "Opportunity"]).describe("Which kind of record"),
-        limit: z.number().int().min(1).max(RECENT_MAX).optional()
-          .describe(`Maximum records (1-${RECENT_MAX}, default ${RECENT_DEFAULT})`),
-      },
-      annotations: { title: "Get my recent records", ...READ_ONLY },
-    }, run("get_recent_records", FIELDS.recent, (a: { object: "Account" | "Contact" | "Opportunity"; limit?: number }, req) =>
-      ctx.backend.recentRecords({ object: a.object, limit: (a.limit ?? RECENT_DEFAULT) + 1 }, req),
-    (a) => a.limit ?? RECENT_DEFAULT));
+  // Discovery tools: they only make sense as the signed-in user.
+  // One more than shown is requested so "truncated" is accurate; the entity service allows 25.
+  const RECENT_MAX = Math.min(20, ctx.maxResults);
+  const RECENT_DEFAULT = Math.min(10, RECENT_MAX);
+  server.registerTool("get_recent_records", {
+    title: "Get my recent records",
+    description:
+      "Accounts, contacts or opportunities I recently viewed or changed in Salesforce, newest first. " +
+      "Use it when I say \"my recent accounts\" or \"that opportunity I was looking at\" without a name or ID. " +
+      "Returns IDs and names; use the search tools with the IDs for details.",
+    inputSchema: {
+      object: z.enum(["Account", "Contact", "Opportunity"]).describe("Which kind of record"),
+      limit: z.number().int().min(1).max(RECENT_MAX).optional()
+        .describe(`Maximum records (1-${RECENT_MAX}, default ${RECENT_DEFAULT})`),
+    },
+    annotations: { title: "Get my recent records", ...READ_ONLY },
+  }, run("get_recent_records", FIELDS.recent, (a: { object: "Account" | "Contact" | "Opportunity"; limit?: number }, req) =>
+    ctx.backend.recentRecords({ object: a.object, limit: (a.limit ?? RECENT_DEFAULT) + 1 }, req),
+  (a) => a.limit ?? RECENT_DEFAULT));
 
-    // As above; the entity service allows 20 per object.
-    const SEARCH_MAX = Math.min(15, ctx.maxResults);
-    const SEARCH_DEFAULT = Math.min(5, SEARCH_MAX);
-    server.registerTool("search_sales", {
-      title: "Search accounts, contacts and opportunities",
-      description:
-        "Find a name across accounts, contacts and opportunities at once, e.g. \"everything about Acme\". " +
-        "Use it when you don't know which kind of record holds the name. Returns matches grouped by kind; " +
-        "use the specific search tools or get_account_overview for details.",
-      inputSchema: {
-        term: searchText.describe("Text to find in record names (at least 2 characters)"),
-        limit: z.number().int().min(1).max(SEARCH_MAX).optional()
-          .describe(`Maximum matches of each kind (1-${SEARCH_MAX}, default ${SEARCH_DEFAULT})`),
-      },
-      annotations: { title: "Search accounts, contacts and opportunities", ...READ_ONLY },
-    }, guarded("search_sales", async (a: { term: string; limit?: number }, req) => {
-      const n = a.limit ?? SEARCH_DEFAULT;
-      const [found = {}] = await ctx.backend.searchSales({ term: a.term, limit: n + 1 }, req);
-      const group = (key: string, fields: readonly string[]) => {
-        const rows = Array.isArray(found[key]) ? (found[key] as unknown[]) : [];
-        const records = rows.filter((r): r is SalesRecord => !!r && typeof r === "object" && !Array.isArray(r));
-        return { records, page: page(records, fields, n) };
-      };
-      const accounts = group("accounts", FIELDS.searchAccount);
-      const contacts = group("contacts", FIELDS.searchContact);
-      const opportunities = group("opportunities", FIELDS.searchOpportunity);
-      return {
-        rows: accounts.records.length + contacts.records.length + opportunities.records.length,
-        reply: json({ accounts: accounts.page, contacts: contacts.page, opportunities: opportunities.page }),
-      };
-    }));
-  }
+  // As above; the entity service allows 20 per object.
+  const SEARCH_MAX = Math.min(15, ctx.maxResults);
+  const SEARCH_DEFAULT = Math.min(5, SEARCH_MAX);
+  server.registerTool("search_sales", {
+    title: "Search accounts, contacts and opportunities",
+    description:
+      "Find a name across accounts, contacts and opportunities at once, e.g. \"everything about Acme\". " +
+      "Use it when you don't know which kind of record holds the name. Returns matches grouped by kind; " +
+      "use the specific search tools or get_account_overview for details.",
+    inputSchema: {
+      term: searchText.describe("Text to find in record names (at least 2 characters)"),
+      limit: z.number().int().min(1).max(SEARCH_MAX).optional()
+        .describe(`Maximum matches of each kind (1-${SEARCH_MAX}, default ${SEARCH_DEFAULT})`),
+    },
+    annotations: { title: "Search accounts, contacts and opportunities", ...READ_ONLY },
+  }, guarded("search_sales", async (a: { term: string; limit?: number }, req) => {
+    const n = a.limit ?? SEARCH_DEFAULT;
+    const [found = {}] = await ctx.backend.searchSales({ term: a.term, limit: n + 1 }, req);
+    const group = (key: string, fields: readonly string[]) => {
+      const rows = Array.isArray(found[key]) ? (found[key] as unknown[]) : [];
+      const records = rows.filter((r): r is SalesRecord => !!r && typeof r === "object" && !Array.isArray(r));
+      return { records, page: page(records, fields, n) };
+    };
+    const accounts = group("accounts", FIELDS.searchAccount);
+    const contacts = group("contacts", FIELDS.searchContact);
+    const opportunities = group("opportunities", FIELDS.searchOpportunity);
+    return {
+      rows: accounts.records.length + contacts.records.length + opportunities.records.length,
+      reply: json({ accounts: accounts.page, contacts: contacts.page, opportunities: opportunities.page }),
+    };
+  }));
 
   // Report search, as the user: only reports in folders shared with them. Running reports is not
-  // offered (Salesforce's sobject-reads server can't either). User mode only.
-  if (userMode) {
-    const REPORT_SEARCH_MAX = Math.min(25, ctx.maxResults);
-    const REPORT_SEARCH_DEFAULT = Math.min(10, REPORT_SEARCH_MAX);
-    server.registerTool("search_reports", {
-      title: "Find Salesforce reports",
-      description:
-        "Find Salesforce reports I can see, by name, e.g. \"pipeline\" or \"forecast\". Returns report IDs, names, " +
-        "folders, descriptions and formats. It doesn't run reports or return their data.",
-      inputSchema: {
-        nameContains: searchText.optional().describe("Part of the report name (at least 2 characters). Omit to list all"),
-        limit: z.number().int().min(1).max(REPORT_SEARCH_MAX).optional()
-          .describe(`Maximum reports (1-${REPORT_SEARCH_MAX}, default ${REPORT_SEARCH_DEFAULT})`),
-        offset,
-      },
-      annotations: { title: "Find Salesforce reports", ...READ_ONLY },
-    }, run("search_reports", FIELDS.report, (a: { nameContains?: string; limit?: number; offset?: number }, req) =>
-      ctx.backend.searchReports({
-        ...(a.nameContains ? { nameContains: a.nameContains } : {}),
-        limit: (a.limit ?? REPORT_SEARCH_DEFAULT) + 1,
-        offset: a.offset ?? 0,
-      }, req),
-    (a) => a.limit ?? REPORT_SEARCH_DEFAULT));
-  }
+  // offered (Salesforce's sobject-reads server can't either).
+  const REPORT_SEARCH_MAX = Math.min(25, ctx.maxResults);
+  const REPORT_SEARCH_DEFAULT = Math.min(10, REPORT_SEARCH_MAX);
+  server.registerTool("search_reports", {
+    title: "Find Salesforce reports",
+    description:
+      "Find Salesforce reports I can see, by name, e.g. \"pipeline\" or \"forecast\". Returns report IDs, names, " +
+      "folders, descriptions and formats. It doesn't run reports or return their data.",
+    inputSchema: {
+      nameContains: searchText.optional().describe("Part of the report name (at least 2 characters). Omit to list all"),
+      limit: z.number().int().min(1).max(REPORT_SEARCH_MAX).optional()
+        .describe(`Maximum reports (1-${REPORT_SEARCH_MAX}, default ${REPORT_SEARCH_DEFAULT})`),
+      offset,
+    },
+    annotations: { title: "Find Salesforce reports", ...READ_ONLY },
+  }, run("search_reports", FIELDS.report, (a: { nameContains?: string; limit?: number; offset?: number }, req) =>
+    ctx.backend.searchReports({
+      ...(a.nameContains ? { nameContains: a.nameContains } : {}),
+      limit: (a.limit ?? REPORT_SEARCH_DEFAULT) + 1,
+      offset: a.offset ?? 0,
+    }, req),
+  (a) => a.limit ?? REPORT_SEARCH_DEFAULT));
 
-  // Diagnostic for token exchange: shows which Salesforce user the calls run as. User mode only.
-  if (ctx.salesforce) {
-    server.registerTool("check_salesforce_access", {
-      title: "Check my Salesforce access",
-      description:
-        "Checks whether my Salesforce user can read every field and object the sales tools need, and lists " +
-        "what is missing per tool. If this conversation already has its result, use that instead of calling it. " +
-        "Otherwise call it once, before the other sales tools, and keep the result: don't call tools it lists as " +
-        "not ok. Call it again only if I ask, my access changed, or a tool says I can't read a field. " +
-        "About 15 Salesforce calls.",
-      inputSchema: {},
-      annotations: { title: "Check my Salesforce access", ...READ_ONLY },
-    }, guarded("check_salesforce_access", async (_a: Record<string, never>, req) => {
-      const [report = {}] = await ctx.backend.accessCheck(req);
-      const routes = Array.isArray(report["routes"]) ? (report["routes"] as SalesRecord[]) : [];
-      const tools = new Map<string, Set<string>>();
-      for (const r of routes) {
-        const route = typeof r?.["route"] === "string" ? r["route"] : "";
-        const missing = Array.isArray(r?.["missing"])
-          ? (r["missing"] as unknown[]).filter((m): m is string => typeof m === "string")
-            .map((m) => m.replace(/[^A-Za-z0-9_. ()]/g, "").slice(0, 120)).filter(Boolean)
-          : [];
-        for (const tool of ROUTE_TOOLS[route] ?? []) {
-          const set = tools.get(tool) ?? new Set<string>();
-          missing.forEach((m) => set.add(m));
-          tools.set(tool, set);
-        }
+  // Diagnostic for token exchange: shows which Salesforce user the calls run as.
+  server.registerTool("check_salesforce_access", {
+    title: "Check my Salesforce access",
+    description:
+      "Checks whether my Salesforce user can read every field and object the sales tools need, and lists " +
+      "what is missing per tool. If this conversation already has its result, use that instead of calling it. " +
+      "Otherwise call it once, before the other sales tools, and keep the result: don't call tools it lists as " +
+      "not ok. Call it again only if I ask, my access changed, or a tool says I can't read a field. " +
+      "About 15 Salesforce calls.",
+    inputSchema: {},
+    annotations: { title: "Check my Salesforce access", ...READ_ONLY },
+  }, guarded("check_salesforce_access", async (_a: Record<string, never>, req) => {
+    const [report = {}] = await ctx.backend.accessCheck(req);
+    const routes = Array.isArray(report["routes"]) ? (report["routes"] as SalesRecord[]) : [];
+    const tools = new Map<string, Set<string>>();
+    for (const r of routes) {
+      const route = typeof r?.["route"] === "string" ? r["route"] : "";
+      const missing = Array.isArray(r?.["missing"])
+        ? (r["missing"] as unknown[]).filter((m): m is string => typeof m === "string")
+          .map((m) => m.replace(/[^A-Za-z0-9_. ()]/g, "").slice(0, 120)).filter(Boolean)
+        : [];
+      for (const tool of ROUTE_TOOLS[route] ?? []) {
+        const set = tools.get(tool) ?? new Set<string>();
+        missing.forEach((m) => set.add(m));
+        tools.set(tool, set);
       }
-      const perTool = [...tools.entries()].sort(([a], [b]) => a.localeCompare(b))
-        .map(([tool, missing]) => ({ tool, ok: missing.size === 0, missing: [...missing].sort().slice(0, 50) }));
-      const blocked = perTool.filter((t) => !t.ok);
-      return {
-        rows: perTool.length,
-        reply: json({
-          allToolsAvailable: blocked.length === 0,
-          tools: perTool,
-          ...(blocked.length
-            ? { note: "The listed fields or objects are hidden from your Salesforce user (field-level security or " +
-                "object permissions), so these tools fail until your Salesforce admin grants read access." }
-            : {}),
-        }),
-      };
-    }));
+    }
+    const perTool = [...tools.entries()].sort(([a], [b]) => a.localeCompare(b))
+      .map(([tool, missing]) => ({ tool, ok: missing.size === 0, missing: [...missing].sort().slice(0, 50) }));
+    const blocked = perTool.filter((t) => !t.ok);
+    return {
+      rows: perTool.length,
+      reply: json({
+        allToolsAvailable: blocked.length === 0,
+        tools: perTool,
+        ...(blocked.length
+          ? { note: "The listed fields or objects are hidden from your Salesforce user (field-level security or " +
+              "object permissions), so these tools fail until your Salesforce admin grants read access." }
+          : {}),
+      }),
+    };
+  }));
 
-    server.registerTool("salesforce_whoami", {
-      title: "Show my Salesforce identity",
-      description:
-        "Shows which Salesforce user this connector reads data as, and a few accounts that user can see. " +
-        "Use it to check that your Salesforce access is set up correctly.",
-      inputSchema: {},
-      annotations: { title: "Show my Salesforce identity", ...READ_ONLY },
-    }, run("salesforce_whoami", FIELDS.identity, (_a: Record<string, never>, req) => ctx.backend.salesforceIdentity(req)));
-  }
+  server.registerTool("salesforce_whoami", {
+    title: "Show my Salesforce identity",
+    description:
+      "Shows which Salesforce user this connector reads data as, and a few accounts that user can see. " +
+      "Use it to check that your Salesforce access is set up correctly.",
+    inputSchema: {},
+    annotations: { title: "Show my Salesforce identity", ...READ_ONLY },
+  }, run("salesforce_whoami", FIELDS.identity, (_a: Record<string, never>, req) => ctx.backend.salesforceIdentity(req)));
 }

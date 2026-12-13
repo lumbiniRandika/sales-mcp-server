@@ -19,9 +19,9 @@ Claude ──(Asgardeo user token)──► Sales MCP server ──(client-crede
 | `get_opportunity_stage_history` | `POST /opportunities/stage-history/search` | stage changes with dates |
 | `get_account_overview` | `POST /customer-search`, `/contacts/search` and `/opportunities/search`, in parallel | one account with its contacts and (by default open) opportunities |
 | `get_opportunity_overview` | `POST /opportunities/search`, `/opportunity-line-items/search`, `/opportunity-contacts/search` and `/opportunities/activities/search`, in parallel | one opportunity with its line items (no commission), contact roles and latest activity (subjects only; `activityLimit: 0` skips it) |
-| `get_recent_records` (user mode only) | `POST /as-user/recent` | IDs and names of accounts, contacts or opportunities I recently viewed |
-| `search_sales` (user mode only) | `POST /as-user/search` | name matches across accounts, contacts and opportunities, grouped by kind |
-| `search_reports` (user mode only) | `POST /as-user/reports/search` | Salesforce reports I can see, by name |
+| `get_recent_records` | `POST /as-user/recent` | IDs and names of accounts, contacts or opportunities I recently viewed |
+| `search_sales` | `POST /as-user/search` | name matches across accounts, contacts and opportunities, grouped by kind |
+| `search_reports` | `POST /as-user/reports/search` | Salesforce reports I can see, by name |
 
 All tools are read-only. Each one validates its arguments (Salesforce IDs, lengths, list sizes;
 search terms need at least 2 characters and may not contain `%`, `_` or `*`), applies a per-user
@@ -119,8 +119,7 @@ The server refuses to start on an invalid or incomplete configuration and logs w
 
 ### Backend
 
-There is no mock or demo mode (`BACKEND_MODE` from older builds is ignored and logged as
-`config.ignored`). The tools always call the sales entity service. Set the four `BACKEND_*` values from the Choreo
+The tools always call the sales entity service's `/as-user` routes; there is no mock mode. Set the four `BACKEND_*` values from the Choreo
 dev application (store the secret as a secret in OpenChoreo). The server fetches a token with
 `grant_type=client_credentials` (HTTP Basic client auth), caches it until 60 s before expiry,
 and refreshes once and retries if the backend answers `401`.
@@ -135,10 +134,10 @@ Backend logging (bodies, tokens and the client secret are never logged):
 | `backend.request` | every entity-service call | `method`, `path`, `status`, `ms`, `retried`, `outcome` (`ok`, `error`, `retrying_with_new_token`, `unexpected_response`), `records`, `correlationId` |
 | `backend.request_failed` | backend unreachable or timed out | `path`, `timedOut`, `message` |
 
-### Salesforce access as the signed-in user (`SF_AUTH_MODE=user`)
+### Salesforce access as the signed-in user
 
-By default (`integration`) the entity service reads Salesforce as its integration user. In `user`
-mode each tool call runs as the signed-in user's own Salesforce user:
+Every tool call runs as the signed-in user's own Salesforce user. There is no integration-user mode:
+the server never calls the entity service's integration-user routes.
 
 ```
 Claude ──(Asgardeo token A)──► MCP server ──(token exchange: A + External Client App credentials)──► Salesforce token endpoint
@@ -155,37 +154,34 @@ Claude ──(Asgardeo token A)──► MCP server ──(token exchange: A + E
   exchanges once more.
 - No fallback: if the exchange fails (no unique active Salesforce user, app not assigned to the user,
   wrong credentials), the tool returns "Your Salesforce access could not be verified" and no backend
-  call is made. The integration-user routes are never called in this mode.
+  call is made.
 - Tokens A and B and the consumer secret are never logged. `salesforce.exchange` logs the user
   reference and the Salesforce user ID; `salesforce.exchange_rejected` logs Salesforce's `error` code.
-- The `check_salesforce_access` tool (user mode only) lists, per tool, the fields and objects the
+- The `check_salesforce_access` tool lists, per tool, the fields and objects the
   user's Salesforce access hides (field-level security or object permissions). It costs about 15
-  Salesforce describe calls. In user mode the server instructions tell Claude to call it once at the
+  Salesforce describe calls. The server instructions tell Claude to call it once at the
   start of each conversation, keep the result in the conversation, and not call tools it reports as
   blocked. When a tool hits a hidden field anyway, its error names the field and points to this tool.
-- The `salesforce_whoami` tool (user mode only) shows which Salesforce user the calls run as (with
+- The `salesforce_whoami` tool shows which Salesforce user the calls run as (with
   email, role, profile, manager and time zone), for testing the setup.
-- "My records": `search_opportunities` and `search_customers` take `ownedByMe` (user mode only). The
+- "My records": `search_opportunities` and `search_customers` take `ownedByMe`. The
   Salesforce user ID comes from the token exchange response, so it costs no extra call; it is sent as
   `ownerIds`.
-- `ownerEmails` on `search_customers` is sent as `customerOwnersAnyRole` when the read goes to
-  Salesforce (always in user mode, or with `realTime` in integration mode), because the entity
-  service applies `customerOwners` only on the synced-database path. On Salesforce it matches the
-  account owner, renewal manager or field sales owner.
+- `search_customers` always reads Salesforce (`isRealTime: true`), never the entity service's synced
+  database, which applies no per-user sharing. `ownerEmails` is sent as `customerOwnersAnyRole`,
+  which matches the account owner, renewal manager or field sales owner.
 - `get_account_overview` makes three backend requests and `get_opportunity_overview` four, but each
   counts once against the per-minute and daily limits.
-- `get_recent_records` and `search_sales` exist only in user mode: a recent list or a search as the
-  integration user would show other people's data. The entity service builds the SOQL/SOSL from
+- `get_recent_records` and `search_sales`: the entity service builds the SOQL/SOSL from
   validated input (an allow-listed object; an escaped search term) and selects standard fields only.
   The search term is redacted in the audit log, like other free-text arguments.
-- `search_reports` exists only in user mode, so only reports in folders shared with the user come
-  back. It lists reports; it doesn't run them (neither can Salesforce's `sobject-reads` server).
+- `search_reports` returns only reports in folders shared with the user. It lists reports; it doesn't run them (neither can Salesforce's `sobject-reads` server).
 - See [`docs/sobject-reads-parity.md`](docs/sobject-reads-parity.md) for how these tools compare with
   Salesforce's hosted `sobject-reads` MCP server.
 
-Settings: `SF_AUTH_MODE`, `SF_TOKEN_URL`, `SF_CLIENT_ID`, `SF_CLIENT_SECRET`, `SF_SUBJECT_TOKEN_TYPE`,
+Settings: `SF_TOKEN_URL`, `SF_CLIENT_ID`, `SF_CLIENT_SECRET`, `SF_SUBJECT_TOKEN_TYPE`,
 `SF_SCOPE`, `SF_TOKEN_TTL_SECONDS`, `SF_TIMEOUT_MS` (see [`.env.example`](.env.example)).
-`ASGARDEO_CLIENT_ID` is required in this mode.
+`SF_TOKEN_URL`, `SF_CLIENT_ID`, `SF_CLIENT_SECRET` and `ASGARDEO_CLIENT_ID` are required.
 
 ## Run and test
 
