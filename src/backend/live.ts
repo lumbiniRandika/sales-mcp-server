@@ -54,6 +54,50 @@ export function describeFetchError(error: unknown): Record<string, unknown> {
   };
 }
 
+/** Safe identifiers only: error codes and header values, never free text from a response. */
+function safeToken(value: unknown, max = 60): string | undefined {
+  if (typeof value !== "string" && typeof value !== "number") return undefined;
+  const cleaned = String(value).replace(/[^A-Za-z0-9_.:\/\- ]/g, "").trim().slice(0, max);
+  return cleaned || undefined;
+}
+
+interface ErrorBody {
+  json?: Record<string, unknown>;
+  /** For logs: where the error came from, without the body itself. */
+  info: Record<string, unknown>;
+}
+
+/**
+ * Reads an error response once and describes its origin for the logs: the JSON error code
+ * (entity service codes, or Choreo gateway codes such as 900908), or for HTML the page title
+ * (e.g. a Cloudflare challenge), plus the server and cf-ray headers. Bodies are not logged.
+ */
+async function readErrorBody(response: Response): Promise<ErrorBody> {
+  const contentType = response.headers.get("content-type") ?? "";
+  const text = await response.text().catch(() => "");
+  const info: Record<string, unknown> = {
+    server: safeToken(response.headers.get("server")),
+    cfRay: safeToken(response.headers.get("cf-ray")),
+    contentType: safeToken(contentType.split(";")[0]),
+  };
+  if (!text) return { info: { ...info, bodyKind: "empty" } };
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const json = parsed as Record<string, unknown>;
+      const code = json["code"] ?? json["error"] ?? (json["fault"] as { code?: unknown } | undefined)?.code;
+      return { json, info: { ...info, bodyKind: "json", code: safeToken(code) } };
+    }
+  } catch {
+    // not JSON
+  }
+  if (/<html|<!doctype/i.test(text)) {
+    const title = /<title[^>]*>([^<]{0,120})<\/title>/i.exec(text)?.[1];
+    return { info: { ...info, bodyKind: "html", htmlTitle: safeToken(title) } };
+  }
+  return { info: { ...info, bodyKind: "text" } };
+}
+
 /** Every route is the per-user variant. */
 const ROUTE_PREFIX = "/as-user";
 
@@ -209,37 +253,38 @@ export class LiveBackend implements SalesBackend {
     if (response.status === 401) {
       // The entity service marks a rejected user token with a code; anything else is the gateway
       // rejecting the server's own token.
-      const body = (await response.json().catch(() => undefined)) as { code?: unknown } | undefined;
-      if (body?.code === SALESFORCE_TOKEN_REJECTED) {
+      const { json: body, info } = await readErrorBody(response);
+      if (body?.["code"] === SALESFORCE_TOKEN_REJECTED) {
         log.warn("backend.request", { method: "POST", path, correlationId, status: 401, ms: Date.now() - started, retried, outcome: "salesforce_token_rejected" });
         throw new SalesforceTokenRejectedError();
       }
       // The server's token was revoked or expired early: refresh once and retry.
       if (!retried) {
-        log.warn("backend.request", { method: "POST", path, correlationId, status: 401, ms: Date.now() - started, outcome: "retrying_with_new_token" });
+        log.warn("backend.request", { method: "POST", path, correlationId, status: 401, ms: Date.now() - started, outcome: "retrying_with_new_token", ...info });
         return this.post(route, payload, req, opts, true);
       }
-      log.warn("backend.request", { method: "POST", path, correlationId, status: 401, ms: Date.now() - started, retried, outcome: "error" });
+      log.warn("backend.request", { method: "POST", path, correlationId, status: 401, ms: Date.now() - started, retried, outcome: "error", ...info });
       throw new BackendError("The sales backend returned an error (HTTP 401)", 401);
     }
 
     const ms = Date.now() - started;
     if (response.status === 403) {
-      const body = (await response.json().catch(() => undefined)) as { code?: unknown; missing?: unknown } | undefined;
-      if (body?.code === SALESFORCE_FIELD_ACCESS) {
+      const { json: body, info } = await readErrorBody(response);
+      if (body?.["code"] === SALESFORCE_FIELD_ACCESS) {
         // Salesforce metadata (an API name), but shown to the model: keep only API-name characters.
-        const missing = typeof body.missing === "string"
-          ? body.missing.replace(/[^A-Za-z0-9_. ()]/g, "").slice(0, 120) || undefined
+        const rawMissing = body["missing"];
+        const missing = typeof rawMissing === "string"
+          ? rawMissing.replace(/[^A-Za-z0-9_. ()]/g, "").slice(0, 120) || undefined
           : undefined;
         log.warn("backend.request", { method: "POST", path, correlationId, status: 403, ms, retried, outcome: "salesforce_field_access", missing });
         throw new SalesforceFieldAccessError(missing);
       }
-      log.warn("backend.request", { method: "POST", path, correlationId, status: 403, ms, retried, outcome: "error" });
+      log.warn("backend.request", { method: "POST", path, correlationId, status: 403, ms, retried, outcome: "error", ...info });
       throw new BackendError("The sales backend returned an error (HTTP 403)", 403);
     }
     if (!response.ok) {
-      log.warn("backend.request", { method: "POST", path, correlationId, status: response.status, ms, retried, outcome: "error" });
-      await response.body?.cancel();
+      const { info } = await readErrorBody(response);
+      log.warn("backend.request", { method: "POST", path, correlationId, status: response.status, ms, retried, outcome: "error", ...info });
       if (response.status === 400) throw new BackendError("The sales backend rejected the search criteria", 400);
       throw new BackendError(`The sales backend returned an error (HTTP ${response.status})`, response.status);
     }

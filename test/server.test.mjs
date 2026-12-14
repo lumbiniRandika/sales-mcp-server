@@ -489,6 +489,48 @@ describe("Backend network failures", () => {
     assert.equal(thrown?.message, "Could not verify your Salesforce access");
     assert.equal(sent, false);
   });
+
+  // Errors that never reach the entity service (an edge proxy or the gateway) must be
+  // identifiable from the MCP server's own log, without logging response bodies.
+  const errorCases = [
+    {
+      name: "a Cloudflare challenge page (HTML 403) is logged by its title and cf-ray",
+      response: () => new Response("<!DOCTYPE html><html><head><title>Just a moment...</title></head><body>secret-ish page text</body></html>",
+        { status: 403, headers: { "content-type": "text/html; charset=UTF-8", server: "cloudflare", "cf-ray": "a681cc1a9cca5138-SIN" } }),
+      expect: { bodyKind: "html", htmlTitle: "Just a moment...", server: "cloudflare", cfRay: "a681cc1a9cca5138-SIN", contentType: "text/html" },
+      notLogged: "secret-ish page text",
+    },
+    {
+      name: "a gateway error code (JSON 403, e.g. 900908) is logged without its message",
+      response: () => new Response(JSON.stringify({ code: "900908", message: "Resource forbidden <customer data?>", description: "detail" }),
+        { status: 403, headers: { "content-type": "application/json" } }),
+      expect: { bodyKind: "json", code: "900908", contentType: "application/json" },
+      notLogged: "Resource forbidden",
+    },
+    {
+      name: "a 502 with an empty body is marked as empty",
+      response: () => new Response(null, { status: 502 }),
+      expect: { bodyKind: "empty", status: 502 },
+    },
+  ];
+  for (const c of errorCases) {
+    test(c.name, async () => {
+      const config = loadConfig(env());
+      const backend = new LiveBackend(config.backend, async (url, init) => {
+        if (String(url) === config.backend.tokenUrl) return fetch(url, init);
+        return c.response();
+      });
+      let thrown;
+      const lines = await captureBackendLogs(async () => {
+        thrown = await backend.searchCustomers({ name: "xx", limit: 1, offset: 0 }, { correlationId: "corr-err-0001", salesforceToken: "sf-t" }).catch((e) => e);
+      });
+      assert.ok(thrown, "the call fails");
+      const line = lines.find((l) => l.event === "backend.request" && l.outcome === "error");
+      assert.ok(line, "an error line is logged");
+      for (const [k, v] of Object.entries(c.expect)) assert.equal(line[k], v, k);
+      if (c.notLogged) assert.ok(!JSON.stringify(lines).includes(c.notLogged), "the response body is not logged");
+    });
+  }
 });
 
 /** Runs fn while capturing JSON log lines written to stdout and stderr. */

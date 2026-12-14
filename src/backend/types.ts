@@ -40,7 +40,6 @@ export interface OpportunityFilter {
   customerIds?: string[];
   nameContains?: string;
   isClosed?: boolean;
-  isOnlyActiveOpportunities?: boolean;
   /** Salesforce User IDs of the opportunity owner. */
   ownerIds?: string[];
   limit?: number;

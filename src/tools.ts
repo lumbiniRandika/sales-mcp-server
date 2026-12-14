@@ -67,7 +67,7 @@ const FIELDS = {
   searchContact: ["id", "name", "title", "email", "accountId", "accountName"],
   searchOpportunity: ["id", "name", "stageName", "closeDate", "accountId", "accountName", "owner"],
   identity: ["userId", "organizationId", "username", "name", "email", "timeZone", "locale", "role", "profile",
-    "manager", "sampleAccounts"],
+    "manager"],
   report: ["id", "name", "folderName", "description", "format", "lastRunDate"],
 } as const;
 
@@ -558,7 +558,7 @@ export function registerTools(server: McpServer, ctx: ToolContext): void {
   server.registerTool("salesforce_whoami", {
     title: "Show my Salesforce identity",
     description:
-      "Shows which Salesforce user this connector reads data as, and a few accounts that user can see. " +
+      "Shows which Salesforce user this connector reads data as. " +
       "Use it to check that your Salesforce access is set up correctly.",
     inputSchema: {},
     annotations: { title: "Show my Salesforce identity", ...READ_ONLY },
